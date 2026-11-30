@@ -69,6 +69,36 @@ export class AuthService {
     };
   }
 
+  async describeCaller(rawToken: string): Promise<{
+    endpointId: string;
+    projectId: string;
+    role: EndpointRole;
+    scopes: string[];
+    expiresAt: number | null;
+    createdAt: number;
+  }> {
+    // authenticate() enforces presence, revocation and expiry; the row it
+    // matched must still exist here. Never returns token material or hashes.
+    const principal = await this.authenticate(rawToken);
+    const token = rawToken.startsWith('Bearer ') ? rawToken.slice(7).trim() : rawToken.trim();
+    const tokenHash = await sha256(token);
+    const row = await this.db.queryFirst<{
+      expires_at: number | null;
+      created_at: number;
+    }>(`SELECT expires_at, created_at FROM credentials WHERE token_hash = ?`, [tokenHash]);
+    if (!row) {
+      throw new SwitchboardError('UNAUTHORIZED', 'Invalid credentials');
+    }
+    return {
+      endpointId: principal.endpointId,
+      projectId: principal.projectId,
+      role: principal.role,
+      scopes: principal.scopes,
+      expiresAt: row.expires_at,
+      createdAt: row.created_at,
+    };
+  }
+
   async createProject(id: string, name: string): Promise<void> {
     const now = Date.now();
     await this.db.execute(
@@ -122,8 +152,10 @@ export class AuthService {
       endpoint_id: string;
       project_id: string;
       revoked: number;
+      scopes: string;
+      expires_at: number | null;
     }>(
-      `SELECT endpoint_id, project_id, revoked FROM credentials WHERE token_hash = ?`,
+      `SELECT endpoint_id, project_id, revoked, scopes, expires_at FROM credentials WHERE token_hash = ?`,
       [tokenHash]
     );
 
@@ -140,11 +172,37 @@ export class AuthService {
           'Cannot issue token: token is already assigned to a different endpoint'
         );
       }
-      // Update existing active token scopes and expiry, never reactivating revoked
-      await this.db.execute(
-        `UPDATE credentials SET scopes = ?, expires_at = ? WHERE token_hash = ? AND revoked = 0`,
-        [JSON.stringify(scopes), expiresAt, tokenHash]
-      );
+      // Immutable replay: an expired row can never be reactivated, and a live
+      // row can only be re-stated identically. Anything else is an explicit
+      // rotation, never a silent mutation of scopes or expiry.
+      if (existing.expires_at !== null && existing.expires_at <= now) {
+        throw new SwitchboardError(
+          'CONFLICT',
+          'Cannot reactivate an expired credential; issue a fresh token'
+        );
+      }
+      let storedScopes: string[] = [];
+      try {
+        storedScopes = JSON.parse(existing.scopes);
+      } catch {
+        storedScopes = [];
+      }
+      const sortedStored = [...storedScopes].sort();
+      const sortedScopes = [...scopes].sort();
+      const sameScopes =
+        sortedStored.length === sortedScopes.length &&
+        sortedStored.every((s, i) => s === sortedScopes[i]);
+      const sameExpiry =
+        (existing.expires_at === null && expiresAt === null) ||
+        (typeof existing.expires_at === 'number' &&
+          typeof expiresAt === 'number' &&
+          Math.abs(existing.expires_at - expiresAt) <= 60000);
+      if (!sameScopes || !sameExpiry) {
+        throw new SwitchboardError(
+          'CONFLICT',
+          'Token is already issued with different parameters; use rotate for replacement'
+        );
+      }
       return;
     }
 

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { SwitchboardService } from '../core/service.js';
 import type { AuthPrincipal } from '../core/types.js';
 import { AuthService } from '../auth/auth-service.js';
+import { SwitchboardError } from '../core/errors.js';
 import { BudgetManager } from '../operations/budget.js';
 
 export function createSwitchboardMcpServer(
@@ -240,14 +241,22 @@ export function createSwitchboardMcpServer(
     'rotate_credential',
     {
       new_token: z.string().describe('New bearer token to issue'),
-      old_token: z.string().optional().describe('Existing token being rotated'),
+      old_token: z.string().optional().describe('Existing token being rotated (required: rotation must name the credential being replaced)'),
       grace_period_ms: z.number().int().optional().describe('Grace period in ms where old token remains valid'),
     },
     async (params) => {
+      if (!params.old_token) {
+        throw new SwitchboardError(
+          'INVALID_INPUT',
+          'old_token is required: rotation must name the credential being replaced'
+        );
+      }
       const auth = new AuthService(service.database);
       const result = await auth.rotateToken(principal.projectId, principal.endpointId, params.new_token, {
         oldToken: params.old_token,
         gracePeriodMs: params.grace_period_ms,
+        // Least privilege: an MCP caller renews within its own scopes only.
+        scopes: [...principal.scopes],
       });
       return {
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],

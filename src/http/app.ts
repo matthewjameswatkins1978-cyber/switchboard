@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { AuthService } from '../auth/auth-service.js';
+import { AuthService, sha256 } from '../auth/auth-service.js';
 import { SwitchboardService } from '../core/service.js';
 import { SwitchboardError } from '../core/errors.js';
 import { MetricsCollector } from '../core/metrics.js';
@@ -161,6 +161,21 @@ export function createSwitchboardApp(deps: AppDependencies) {
     try { ready = (await deps.readiness?.()) === true; } catch { /* no sensitive error details */ }
     c.header('Cache-Control', 'no-store');
     return c.json({ status: ready ? 'ready' : 'unavailable', ready }, ready ? 200 : 503);
+  });
+
+  // Authenticated self-identity: proves the caller binding (endpoint, project,
+  // role, scopes) and the authoritative credential expiry for THIS bearer.
+  // Reconciliation aid: re-presenting a candidate bearer here returns 200 when
+  // that exact credential is provisioned and active, 401 otherwise. Emits no
+  // token material or hashes.
+  app.get('/api/v1/auth/identity', async (c) => {
+    const authHeader = c.req.header('Authorization');
+    if (!authHeader) {
+      throw new SwitchboardError('UNAUTHORIZED', 'Missing Authorization header');
+    }
+    const identity = await auth.describeCaller(authHeader);
+    c.header('Cache-Control', 'no-store');
+    return c.json(identity);
   });
 
   // Work Board Human-facing Dashboard
@@ -325,10 +340,14 @@ export function createSwitchboardApp(deps: AppDependencies) {
       body.scopes ?? ['read', 'write'],
       body.expiresInMs
     );
-    return c.json({ endpointId: body.endpointId, status: 'issued' });
+    return c.json({ endpointId: body.endpointId, status: 'issued' }, 201);
   });
 
-  // Credential rotation
+  // Credential rotation: self-service is least-privilege, admin retains full
+  // power. A non-admin caller may only renew the credential it presents
+  // (oldToken must equal the authenticating bearer) and may never escalate
+  // beyond its authenticated scopes. Omitting oldToken would retire every
+  // other generation of the endpoint, so it is admin-only.
   app.post('/api/v1/auth/rotate', async (c) => {
     const principal = await requirePrincipal(c);
     const body = await c.req.json();
@@ -336,16 +355,47 @@ export function createSwitchboardApp(deps: AppDependencies) {
       throw new SwitchboardError('INVALID_INPUT', 'newToken is required for credential rotation');
     }
     const targetEndpointId = body.endpointId ?? principal.endpointId;
-    if (principal.role !== 'admin' && targetEndpointId !== principal.endpointId) {
+    const isAdmin = principal.role === 'admin';
+    if (!isAdmin && targetEndpointId !== principal.endpointId) {
       throw new SwitchboardError(
         'FORBIDDEN',
         'Permission denied to rotate credentials for another endpoint'
       );
     }
+    let scopes: string[];
+    if (body.scopes !== undefined) {
+      if (!Array.isArray(body.scopes) || !body.scopes.every((s: unknown) => typeof s === 'string')) {
+        throw new SwitchboardError('INVALID_INPUT', 'scopes must be an array of strings');
+      }
+      scopes = body.scopes;
+    } else {
+      scopes = isAdmin ? ['read', 'write'] : [...principal.scopes];
+    }
+    if (!isAdmin) {
+      if (scopes.some((s) => !principal.scopes.includes(s))) {
+        throw new SwitchboardError(
+          'FORBIDDEN',
+          'Self-service rotation may not escalate beyond authenticated scopes'
+        );
+      }
+      if (!body.oldToken) {
+        throw new SwitchboardError(
+          'INVALID_INPUT',
+          'oldToken is required for self-service rotation'
+        );
+      }
+      const presented = (c.req.header('Authorization') ?? '').replace(/^Bearer\s+/i, '').trim();
+      if (!presented || (await sha256(body.oldToken)) !== (await sha256(presented))) {
+        throw new SwitchboardError(
+          'FORBIDDEN',
+          'Self-service rotation may only renew the presented credential'
+        );
+      }
+    }
     const result = await auth.rotateToken(principal.projectId, targetEndpointId, body.newToken, {
       oldToken: body.oldToken,
       gracePeriodMs: body.gracePeriodMs,
-      scopes: body.scopes,
+      scopes,
       newExpiresInMs: body.expiresInMs,
     });
     return c.json(result);
