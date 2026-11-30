@@ -163,6 +163,21 @@ export function createSwitchboardApp(deps: AppDependencies) {
     return c.json({ status: ready ? 'ready' : 'unavailable', ready }, ready ? 200 : 503);
   });
 
+  // Authenticated self-identity: proves the caller binding (endpoint, project,
+  // role, scopes) and the authoritative credential expiry for THIS bearer.
+  // Reconciliation aid: re-presenting a candidate bearer here returns 200 when
+  // that exact credential is provisioned and active, 401 otherwise. Emits no
+  // token material or hashes.
+  app.get('/api/v1/auth/identity', async (c) => {
+    const authHeader = c.req.header('Authorization');
+    if (!authHeader) {
+      throw new SwitchboardError('UNAUTHORIZED', 'Missing Authorization header');
+    }
+    const identity = await auth.describeCaller(authHeader);
+    c.header('Cache-Control', 'no-store');
+    return c.json(identity);
+  });
+
   // Work Board Human-facing Dashboard
   app.get('/board', async (c) => {
     try {

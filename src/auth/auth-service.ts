@@ -69,6 +69,36 @@ export class AuthService {
     };
   }
 
+  async describeCaller(rawToken: string): Promise<{
+    endpointId: string;
+    projectId: string;
+    role: EndpointRole;
+    scopes: string[];
+    expiresAt: number | null;
+    createdAt: number;
+  }> {
+    // authenticate() enforces presence, revocation and expiry; the row it
+    // matched must still exist here. Never returns token material or hashes.
+    const principal = await this.authenticate(rawToken);
+    const token = rawToken.startsWith('Bearer ') ? rawToken.slice(7).trim() : rawToken.trim();
+    const tokenHash = await sha256(token);
+    const row = await this.db.queryFirst<{
+      expires_at: number | null;
+      created_at: number;
+    }>(`SELECT expires_at, created_at FROM credentials WHERE token_hash = ?`, [tokenHash]);
+    if (!row) {
+      throw new SwitchboardError('UNAUTHORIZED', 'Invalid credentials');
+    }
+    return {
+      endpointId: principal.endpointId,
+      projectId: principal.projectId,
+      role: principal.role,
+      scopes: principal.scopes,
+      expiresAt: row.expires_at,
+      createdAt: row.created_at,
+    };
+  }
+
   async createProject(id: string, name: string): Promise<void> {
     const now = Date.now();
     await this.db.execute(
