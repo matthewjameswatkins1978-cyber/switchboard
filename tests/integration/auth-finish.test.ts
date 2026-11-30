@@ -96,7 +96,7 @@ describe('Auth finish: identity, expiry, overlapping issuance', () => {
         body: JSON.stringify({ endpointId: 'agent-a', token: second }),
       })
     );
-    expect(issue.status).toBeLessThan(300);
+    expect(issue.status).toBe(201);
     // Both generations authenticate: additive, no revocation of the first.
     expect((await get('/api/v1/auth/identity', durableTok)).status).toBe(200);
     expect((await get('/api/v1/auth/identity', second)).status).toBe(200);
@@ -164,5 +164,108 @@ describe('Auth finish: identity, expiry, overlapping issuance', () => {
     expect(rotate.status).toBeLessThan(300);
     expect((await get('/api/v1/auth/identity', durableTok)).status).toBe(200);
     expect((await get('/api/v1/auth/identity', fresh)).status).toBe(200);
+  });
+
+  it('identical repeat issuance is idempotent', async () => {
+    const again = await app.fetch(
+      new Request('http://localhost/api/v1/admin/tokens', {
+        method: 'POST',
+        headers: { ...authz(adminTok), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpointId: 'agent-a', token: durableTok }),
+      })
+    );
+    expect(again.status).toBe(201);
+    expect((await get('/api/v1/auth/identity', durableTok)).status).toBe(200);
+  });
+
+  it('repeat with different parameters is rejected, not silently mutated', async () => {
+    const changed = await app.fetch(
+      new Request('http://localhost/api/v1/admin/tokens', {
+        method: 'POST',
+        headers: { ...authz(adminTok), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpointId: 'agent-a', token: durableTok, scopes: ['read'] }),
+      })
+    );
+    expect(changed.status).toBe(409);
+    // Original parameters intact.
+    const id = await get('/api/v1/auth/identity', durableTok);
+    expect(((await id.json()) as any).scopes).toEqual(['read', 'write']);
+  });
+
+  it('expired credentials can never be reactivated by reissue', async () => {
+    const burned = 'fx-agent-burned-token';
+    await authService.issueToken(project, 'agent-a', burned, ['read', 'write'], -1000);
+    const retry = await app.fetch(
+      new Request('http://localhost/api/v1/admin/tokens', {
+        method: 'POST',
+        headers: { ...authz(adminTok), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpointId: 'agent-a', token: burned }),
+      })
+    );
+    expect(retry.status).toBe(409);
+    expect((await get('/api/v1/auth/identity', burned)).status).toBe(401);
+  });
+
+  it('self-service rotation requires naming the presented credential', async () => {
+    const noOld = await app.fetch(
+      new Request('http://localhost/api/v1/auth/rotate', {
+        method: 'POST',
+        headers: { ...authz(durableTok), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newToken: 'fx-agent-no-old' }),
+      })
+    );
+    expect(noOld.status).toBe(400);
+    expect((await get('/api/v1/auth/identity', 'fx-agent-no-old')).status).toBe(401);
+  });
+
+  it('self-service rotation cannot touch a sibling generation', async () => {
+    const sibling = 'fx-agent-sibling-generation';
+    await authService.issueToken(project, 'agent-a', sibling);
+    const cross = await app.fetch(
+      new Request('http://localhost/api/v1/auth/rotate', {
+        method: 'POST',
+        headers: { ...authz(sibling), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newToken: 'fx-agent-cross', oldToken: durableTok }),
+      })
+    );
+    expect(cross.status).toBe(403);
+    expect((await get('/api/v1/auth/identity', durableTok)).status).toBe(200);
+  });
+
+  it('self-service rotation cannot escalate scopes and inherits by default', async () => {
+    await authService.registerEndpoint(project, 'agent-ro', 'Read Only', 'agent');
+    const roTok = 'fx-agent-read-only-token';
+    await authService.issueToken(project, 'agent-ro', roTok, ['read']);
+    const esc = await app.fetch(
+      new Request('http://localhost/api/v1/auth/rotate', {
+        method: 'POST',
+        headers: { ...authz(roTok), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newToken: 'fx-agent-escalated', oldToken: roTok, scopes: ['read', 'write'] }),
+      })
+    );
+    expect(esc.status).toBe(403);
+    const inherit = await app.fetch(
+      new Request('http://localhost/api/v1/auth/rotate', {
+        method: 'POST',
+        headers: { ...authz(roTok), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newToken: 'fx-agent-inherited', oldToken: roTok, gracePeriodMs: 3600000 }),
+      })
+    );
+    expect(inherit.status).toBeLessThan(300);
+    const id = await get('/api/v1/auth/identity', 'fx-agent-inherited');
+    expect(id.status).toBe(200);
+    expect(((await id.json()) as any).scopes).toEqual(['read']);
+  });
+
+  it('admin rotation without oldToken remains available', async () => {
+    const rotate = await app.fetch(
+      new Request('http://localhost/api/v1/auth/rotate', {
+        method: 'POST',
+        headers: { ...authz(adminTok), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpointId: 'agent-a', newToken: 'fx-agent-admin-rotated' }),
+      })
+    );
+    expect(rotate.status).toBeLessThan(300);
+    expect((await get('/api/v1/auth/identity', 'fx-agent-admin-rotated')).status).toBe(200);
   });
 });

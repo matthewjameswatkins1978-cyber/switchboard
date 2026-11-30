@@ -48,17 +48,16 @@ in the TLS-protected request body and is hashed server-side.
 - `409` — duplicate issuance: the token string is already assigned to a
   **different** endpoint, or the token was previously revoked and can never be
   reactivated. Re-issuing the same string to the **same** endpoint is
-  idempotent (updates scopes/expiry, never reactivates revocation).
+  idempotent only when parameters are identical; a live row re-stated with different scopes or expiry is rejected, and an expired row can never be reactivated. Replay is immutable; replacement goes through rotate.
 - `403` — caller is not an admin. `401` — no/invalid admin bearer.
 - Scoped to the issuing admin's project; cross-project issuance is impossible.
 
-### `POST /api/v1/auth/rotate` — renewal with overlap (self or admin)
+### `POST /api/v1/auth/rotate` — renewal with overlap (self least-privilege, admin full)
 
 Body: `{ endpointId?, newToken, oldToken?, gracePeriodMs?, scopes?, expiresInMs? }`.
-A caller may rotate its own credential; rotating another endpoint's requires
-admin. `gracePeriodMs > 0` keeps the old generation valid until the grace
+Self-service is least-privilege: the caller may only renew the credential it presents (`oldToken` is required and must equal the authenticating bearer), requested scopes must be a subset of the authenticated scopes (omitted scopes inherit the caller's own), and omitting `oldToken` — which would retire every other generation of the endpoint — is admin-only. `gracePeriodMs > 0` keeps the old generation valid until the grace
 expires (or its earlier natural expiry) instead of revoking immediately.
-Replacement tokens must be fresh and unused (`409` otherwise).
+Replacement tokens must be fresh and unused (`409` otherwise). The MCP `rotate_credential` tool follows the same rule: `old_token` is required and the new generation inherits the caller's scopes.
 
 ## 3. Reconciliation recipe (Secret Hatch broker)
 
