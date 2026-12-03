@@ -271,6 +271,48 @@ try {
 // until it "passed", the dispatch leg is left to the Pi Bits real-transport
 // replay, which observes actual activations. Policy-level eligibility is proven
 // above; dispatch is not claimed here.
+// ------------------------------------- 7. no double execution (live records)
+// Manual retrieval followed by a wake must not run the same assignment twice.
+// Verified against the REAL completed records in the live store, not a fixture.
+console.log("");
+console.log("NO DOUBLE EXECUTION (live completed records)");
+try {
+  const state = JSON.parse(readFileSync(statePath, "utf8"));
+  const wakes = state.doorbell?.wakes ?? {};
+  const completed = Object.entries(wakes).filter(([, record]) => record?.state === "JOB_COMPLETED");
+  check("two consecutive real jobs reached JOB_COMPLETED", completed.length >= 2, true);
+  const processed = new Set(Object.keys(wakes));
+  let replayable = 0;
+  for (const [key, record] of completed) {
+    const separator = key.indexOf(String.fromCharCode(0));
+    const senderId = key.slice(0, separator);
+    const messageId = record.messageId ?? key.slice(separator + 1);
+    const decision = policy.decideWake({
+      nowMs: NOW,
+      config: policyConfig,
+      limits,
+      state: policyState({ processedWakeKeys: processed }),
+      message: {
+        senderId,
+        messageId,
+        kind: record.kind ?? "job/assignment.v1",
+        to: cfg.endpoint,
+        recipientType: "endpoint",
+        project: cfg.project,
+        jobId: record.jobId ?? null,
+        replyTo: null,
+        role: null,
+      },
+    });
+    if (decision.decision === "WAKE") replayable += 1;
+    console.log(`  ${decision.decision.padEnd(10)} ${decision.reason.padEnd(18)} ${messageId}`);
+  }
+  check("a completed assignment can never dispatch again", replayable, 0);
+} catch (error) {
+  console.log(`  FAIL  ${error instanceof Error ? error.message : String(error)}`);
+  failures += 1;
+}
+
 console.log("");
 console.log(failures === 0 ? "RESULT: all checks passed" : `RESULT: ${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);
