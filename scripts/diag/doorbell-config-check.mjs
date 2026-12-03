@@ -1,19 +1,24 @@
 #!/usr/bin/env node
 /**
- * SWB-DIAG-001 / SWB-REPAIR verification.
+ * SWB-REPAIR verification: doorbell configuration, activation policy, agent
+ * discovery and message tracing — one command, all read-only.
  *
- * Three read-only checks in one command:
  *   1. DEFAULTS — a scratch home with no config still resolves the closed gates,
- *      which is the mechanism the diagnosis described (kept so the regression
- *      cannot silently drift back).
- *   2. LIVE — the repaired configuration is actually in force for this endpoint.
- *   3. AGENTS — Intercom's own session registry is surfaced as endpoint -> session
- *      mapping. It READS the registry; it never writes one.
+ *      which is the failure mechanism the diagnosis described. Pinned so it
+ *      cannot drift back unnoticed.
+ *   2. LIVE — the repaired configuration is in force for this endpoint.
+ *   3. POLICY — the SHIPPED `decideWake` is executed (Node runs the TypeScript
+ *      directly) against the live config, so targeted wake is proven as logic,
+ *      not asserted in prose: assignments wake, roll calls and chat never do, an
+ *      unauthorised sender is denied, a misaddressed message is denied.
+ *   4. AGENTS — Intercom's own session registry is surfaced as endpoint -> session
+ *      mapping. It READS that registry and never writes one.
+ *   5. TRACE — the roll call is still stored, untouched, and was not retroactively
+ *      woken by enabling the capability.
  *
- * Writes only inside a temp directory, never contacts the server, never reads or
- * acks mail beyond a local state read.
+ * Writes only inside a temp directory, never contacts the server, never acks mail.
  *
- * Usage: node scripts/diag/doorbell-config-check.mjs [installedPackageDir] [liveHome] [missionCwd]
+ * Usage: node scripts/diag/doorbell-config-check.mjs [installedPackageDir] [liveHome] [missionCwd] [intercomCli]
  */
 
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
@@ -26,8 +31,7 @@ const installed = resolve(process.argv[2] ?? "D:/Projects/pi-bits/switchboard-pi
 const liveHome = resolve(process.argv[3] ?? homedir());
 const missionCwd = resolve(process.argv[4] ?? "D:/Projects/switchboard");
 const intercomCli = resolve(process.argv[5] ?? join(liveHome, ".pi", "agent", "npm", "node_modules", "pi-intercom", "cli.mjs"));
-
-const { loadConfig } = await import(pathToFileURL(join(installed, "src", "config.mjs")).href);
+const NOW = 1_800_000_000_000;
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -37,8 +41,9 @@ function check(label, actual, expected) {
   if (!ok) console.log(`        expected ${JSON.stringify(expected)}\n        actual   ${JSON.stringify(actual)}`);
 }
 
-// 1. Defaults: with no config at all the three gates stay closed. This is the
-//    failure mechanism, pinned so it cannot come back unnoticed.
+const { loadConfig } = await import(pathToFileURL(join(installed, "src", "config.mjs")).href);
+
+// ------------------------------------------------------------------ 1. defaults
 const scratchHome = mkdtempSync(join(tmpdir(), "swb-diag-home-"));
 const scratchCwd = mkdtempSync(join(tmpdir(), "swb-diag-cwd-"));
 console.log("DEFAULTS (no config, scratch home)");
@@ -53,25 +58,117 @@ try {
   rmSync(scratchCwd, { recursive: true, force: true });
 }
 
-// 2. Live: the repaired configuration is in force.
+// ---------------------------------------------------------------------- 2. live
 const live = await loadConfig({ home: liveHome, cwd: missionCwd });
+const cfg = live.config;
 console.log("");
 console.log(`LIVE (repaired)  sources: ${live.sources.length ? live.sources.join(", ") : "(none)"}`);
-check("wake capability enabled", live.config.doorbell.enabled, true);
-check("only the coordinator may wake", live.config.doorbell.allowedSenders, ["lucy-chat"]);
-check("assignments wake", live.config.doorbell.wakeKinds, ["job/assignment.v1"]);
-check("continuations resume", live.config.doorbell.continuationKinds, ["job/continuation.v1"]);
-check("roll calls stay non-waking", live.config.doorbell.wakeKinds.includes("task.request.v1"), false);
-check("ordinary chat never wakes", live.config.doorbell.wakeKinds.includes("chat/text.v1"), false);
-check("continuations never wake from cold", live.config.doorbell.wakeKinds.includes("job/continuation.v1"), false);
+check("wake capability enabled", cfg.doorbell.enabled, true);
+check("only the coordinator may wake", cfg.doorbell.allowedSenders, ["lucy-chat"]);
+check("assignments wake", cfg.doorbell.wakeKinds, ["job/assignment.v1"]);
+check("continuations resume", cfg.doorbell.continuationKinds, ["job/continuation.v1"]);
+check("roll calls stay non-waking", cfg.doorbell.wakeKinds.includes("task.request.v1"), false);
+check("ordinary chat never wakes", cfg.doorbell.wakeKinds.includes("chat/text.v1"), false);
+check("continuations ride their own list, not the assignment list", cfg.doorbell.wakeKinds.includes("job/continuation.v1"), false);
 
-// 3. Agents: Intercom is the registry of record. We read it; we do not copy it.
+// -------------------------------------------------------------------- 3. policy
+console.log("");
+console.log("POLICY (shipped decideWake, executed against the live config)");
+const policy = await import(pathToFileURL(join(installed, "src", "doorbell", "policy.ts")).href);
+const policyConfig = {
+  endpoint: cfg.endpoint,
+  project: cfg.project,
+  allowedSenders: cfg.doorbell.allowedSenders,
+  localRole: cfg.doorbell.localRole,
+  wakeKinds: cfg.doorbell.wakeKinds,
+  continuationKinds: cfg.doorbell.continuationKinds,
+};
+const limits = { maxWakeStarts: cfg.doorbell.maxWakeStarts, windowMs: cfg.doorbell.wakeWindowMs, allowanceRemaining: null };
+function policyState(over = {}) {
+  return {
+    wakeEnabled: true,
+    paused: false,
+    emergencyOff: false,
+    endpointLockHeld: true,
+    executionState: "idle",
+    hasPendingMessages: false,
+    activeAssignment: null,
+    waitingDependencyMessageId: null,
+    wakeStartsMs: [],
+    holds: [],
+    processedWakeKeys: new Set(),
+    processedJobIds: new Set(),
+    ambiguousWakeKeys: new Set(),
+    ...over,
+  };
+}
+function decide(message, state = policyState()) {
+  return policy.decideWake({
+    nowMs: NOW,
+    config: policyConfig,
+    limits,
+    state,
+    message: {
+      senderId: "lucy-chat",
+      messageId: "msg-1",
+      kind: "job/assignment.v1",
+      to: cfg.endpoint,
+      recipientType: "endpoint",
+      project: cfg.project,
+      jobId: "job-1",
+      replyTo: null,
+      role: null,
+      ...message,
+    },
+  });
+}
+
+const assignment = decide({ kind: "job/assignment.v1" });
+check("an assignment from the coordinator wakes an idle agent", assignment.decision, "WAKE");
+
+const rollCall = decide({ kind: "task.request.v1" });
+check("a roll call never wakes", rollCall.decision, "STORE_ONLY");
+check("roll call reason", rollCall.reason, "informational-kind");
+
+const chat = decide({ kind: "chat/text.v1" });
+check("ordinary chat never wakes", chat.decision, "STORE_ONLY");
+
+// Measured, not assumed: the shipped policy and the runtime both treat a
+// continuation kind as a wake candidate, with no check that a matching job
+// exists here. My earlier "continuations never wake from cold" was wrong.
+const continuation = decide({ kind: "job/continuation.v1" });
+check("a continuation is wake-eligible (then correlated downstream)", continuation.decision, "WAKE");
+
+const reply = decide({ kind: "chat/text.v1", replyTo: "some-message" });
+check("a reply to a non-waiting message does not wake", reply.decision, "STORE_ONLY");
+
+const foreign = decide({ kind: "job/assignment.v1", senderId: "pi-doorbell-pibits" });
+check("an unauthorised sender is denied", foreign.decision, "DENIED");
+check("denial reason", foreign.reason, "sender-not-authorised");
+
+const misaddressed = decide({ kind: "job/assignment.v1", to: "some-other-endpoint" });
+check("a misaddressed assignment is denied", misaddressed.decision, "DENIED");
+
+const killed = decide({ kind: "job/assignment.v1" }, policyState({ emergencyOff: true }));
+check("the kill switch still wins over everything", killed.decision, "DENIED");
+check("kill switch reason", killed.reason, "emergency-disabled");
+
+const disabled = decide({ kind: "job/assignment.v1" }, policyState({ wakeEnabled: false }));
+check("a disabled capability stores instead of waking", disabled.decision, "STORE_ONLY");
+check("disabled reason", disabled.reason, "wake-disabled");
+
+const busy = decide({ kind: "job/assignment.v1" }, policyState({ executionState: "busy" }));
+check("a busy agent defers rather than dropping the assignment", busy.decision, "DEFER_BUSY");
+
+const duplicate = decide({ kind: "job/assignment.v1" }, policyState({ processedWakeKeys: new Set([policy.wakeKey("lucy-chat", "msg-1")]) }));
+check("a duplicate delivery is suppressed", duplicate.decision, "DUPLICATE");
+
+// -------------------------------------------------------------------- 4. agents
 console.log("");
 console.log("AGENTS (Intercom registry, read-only)");
 try {
   const raw = execFileSync(process.execPath, [intercomCli, "list", "--json"], { encoding: "utf8", timeout: 20_000 });
-  const parsed = JSON.parse(raw);
-  const sessions = Array.isArray(parsed.sessions) ? parsed.sessions : [];
+  const sessions = Array.isArray(JSON.parse(raw).sessions) ? JSON.parse(raw).sessions : [];
   console.log(`  sessions: ${sessions.length}`);
   for (const session of sessions) {
     let endpoint = "(unmapped)";
@@ -81,8 +178,8 @@ try {
     } catch {
       // No project-scope config: the endpoint may come from the user scope, which
       // is the case for this very session. Only claim it when the cwd really is
-      // the mission checkout, so we never label a foreign session with our endpoint.
-      if (resolve(session.cwd) === missionCwd) endpoint = live.config.endpoint;
+      // the mission checkout, so a foreign session is never mislabelled.
+      if (resolve(session.cwd) === missionCwd) endpoint = cfg.endpoint;
     }
     console.log(`  ${endpoint.padEnd(20)} <- ${session.id}  ${session.model}  ${session.status}  ${session.cwd}`);
   }
@@ -92,9 +189,8 @@ try {
   failures += 1;
 }
 
-// 4. Message trace: where the roll call still sits. Enabling the doorbell does
-//    not retroactively dispatch an informational kind, and it must not.
-const statePath = live.config.statePath;
+// --------------------------------------------------------------------- 5. trace
+const statePath = cfg.statePath;
 console.log("");
 console.log(`MESSAGE TRACE (read-only)  ${statePath}`);
 try {
