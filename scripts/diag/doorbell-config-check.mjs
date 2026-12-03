@@ -35,7 +35,10 @@ const intercomCli = resolve(process.argv[5] ?? join(liveHome, ".pi", "agent", "n
 const NOW = 1_800_000_000_000;
 
 let failures = 0;
+let executed = 0;
+const MIN_CHECKS = 30;
 function check(label, actual, expected) {
+  executed += 1;
   const ok = JSON.stringify(actual) === JSON.stringify(expected);
   if (!ok) failures += 1;
   console.log(`${ok ? "PASS" : "FAIL"}  ${label}`);
@@ -313,6 +316,16 @@ try {
   failures += 1;
 }
 
+// A green exit with no visible checks is not evidence. If this file is copied
+// through a pipeline that collapses newlines, everything after the first "//"
+// becomes a comment: nothing runs and node exits 0. The Pi Bits lane hit exactly
+// that while running this script and reported "exit 0, no output". So the result
+// always states how many checks actually executed, and a run below the floor
+// fails loudly instead of passing vacuously.
 console.log("");
-console.log(failures === 0 ? "RESULT: all checks passed" : `RESULT: ${failures} check(s) failed`);
+if (executed < MIN_CHECKS) {
+  console.log(`RESULT: only ${executed} check(s) executed, expected at least ${MIN_CHECKS} — treating this as a failed run, not a pass`);
+  process.exit(1);
+}
+console.log(failures === 0 ? `RESULT: all checks passed (${executed} checks)` : `RESULT: ${failures} of ${executed} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);
