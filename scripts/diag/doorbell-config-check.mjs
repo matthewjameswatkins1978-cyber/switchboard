@@ -26,6 +26,7 @@ import { tmpdir, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 const installed = resolve(process.argv[2] ?? "D:/Projects/pi-bits/switchboard-pi");
 const liveHome = resolve(process.argv[3] ?? homedir());
@@ -191,6 +192,7 @@ try {
 
 // --------------------------------------------------------------------- 5. trace
 const statePath = cfg.statePath;
+const stateHash = createHash("sha256").update(readFileSync(statePath)).digest("hex");
 console.log("");
 console.log(`MESSAGE TRACE (read-only)  ${statePath}`);
 try {
@@ -203,6 +205,59 @@ try {
   const wakeForRollCall = Object.values(wakes).find((record) => typeof record?.messageId === "string" && record.messageId.includes(needle));
   check("informational kind was not retroactively woken", Boolean(wakeForRollCall), false);
   console.log(`  wake records: ${Object.keys(wakes).length}`);
+} catch (error) {
+  console.log(`  FAIL  ${error instanceof Error ? error.message : String(error)}`);
+  failures += 1;
+}
+
+// ------------------------------------------------- 6. manual work retrieval
+// An agent with no wake can still find outstanding work by enumerating its
+// inbox. This demonstrates that path and attaches the adjudicated reason, so
+// "nothing to do" and "not dispatched" are distinguishable without a model.
+console.log("");
+console.log("OUTSTANDING WORK (manual retrieval, read-only)");
+try {
+  const state = JSON.parse(readFileSync(statePath, "utf8"));
+  const inbox = Array.isArray(state.inbox) ? state.inbox : [];
+  const wakes = state.doorbell?.wakes ?? {};
+  const wakeKeys = new Set(Object.keys(wakes));
+  const outstanding = [];
+  for (const entry of inbox) {
+    const envelope = entry?.envelope ?? {};
+    const acked = entry?.ack === "acked" || entry?.ack === "accepted";
+    if (acked) continue;
+    const decision = policy.decideWake({
+      nowMs: NOW,
+      config: policyConfig,
+      limits,
+      state: policyState({
+        wakeEnabled: state.doorbell?.prefs?.enabled === true,
+        processedWakeKeys: wakeKeys,
+      }),
+      message: {
+        senderId: String(entry?.senderId ?? ""),
+        messageId: String(entry?.messageId ?? ""),
+        kind: String(envelope?.kind ?? ""),
+        to: String(envelope?.recipientId ?? ""),
+        recipientType: envelope?.recipientType === "channel" ? "channel" : "endpoint",
+        project: String(envelope?.projectId ?? ""),
+        jobId: typeof envelope?.payload?.jobId === "string" ? envelope.payload.jobId : null,
+        replyTo: typeof envelope?.replyTo === "string" ? envelope.replyTo : null,
+        role: typeof envelope?.payload?.role === "string" ? envelope.payload.role : null,
+      },
+    });
+    if (decision.decision === "WAKE" || decision.decision === "DUPLICATE") continue;
+    outstanding.push({ messageId: entry?.messageId, kind: envelope?.kind, reason: decision.reason });
+  }
+  const recent = outstanding.filter((item) => inbox.slice(-20).some((entry) => entry?.messageId === item.messageId));
+  console.log(`  unacked not wake-eligible: ${outstanding.length} (whole inbox) · ${recent.length} of the last 20 deliveries`);
+  for (const item of outstanding.slice(-3).reverse()) {
+    console.log(`  ${String(item.kind).padEnd(20)} ${item.reason.padEnd(34)} ${item.messageId}`);
+  }
+  check("manual retrieval finds the roll call with its reason", outstanding.some((item) => String(item.messageId).includes("pi-rollcall-20261203-1104") && item.reason === "informational-kind"), true);
+  // Enumeration must not mutate the mailbox. Hash the file before and after.
+  const after = createHash("sha256").update(readFileSync(statePath)).digest("hex");
+  check("enumeration does not touch the mailbox", after, stateHash);
 } catch (error) {
   console.log(`  FAIL  ${error instanceof Error ? error.message : String(error)}`);
   failures += 1;
