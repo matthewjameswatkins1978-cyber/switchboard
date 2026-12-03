@@ -105,6 +105,8 @@ const payload = {
     "LOCAL view only: sessions on this host, published over the existing transport.",
     "Not a remote inventory of another host until that host publishes its own view.",
     "status is the registry's report at read time and is not availability for work.",
+    "Endpoint mapping is by project cwd, not by session: several sessions running in one project all report the same endpoint, and the view does not identify which of them owns it.",
+    "A session whose cwd has no project-scope config is reported unmapped, even when its endpoint is configured at user scope.",
     "Contains no tokens, message bodies or credentials.",
   ],
 };
