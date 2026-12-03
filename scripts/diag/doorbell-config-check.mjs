@@ -263,6 +263,14 @@ try {
   failures += 1;
 }
 
+// NOTE: a runtime-dispatch section was attempted here and removed. Feeding a
+// synthetic commit to the shipped runtime creates the wake record and promotes
+// it to WAKE_ELIGIBLE, but the serialised dispatch pass never calls
+// driver.activate in a bare harness (no Pi driver binding, no poll loop), even
+// after bind(), dispatchNow() and settledIdle(). Rather than tune the harness
+// until it "passed", the dispatch leg is left to the Pi Bits real-transport
+// replay, which observes actual activations. Policy-level eligibility is proven
+// above; dispatch is not claimed here.
 console.log("");
 console.log(failures === 0 ? "RESULT: all checks passed" : `RESULT: ${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);
