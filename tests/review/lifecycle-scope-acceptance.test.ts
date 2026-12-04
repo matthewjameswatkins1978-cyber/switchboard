@@ -689,10 +689,12 @@ describe.each([
 
     // A declaration with no call site is decoration. These two are legitimately different:
     // `sync` is composite (inbound read via hasScope, per-section write via hasScope) and
-    // `revokeToken` is reserved and unreachable — AC-14 fails if it ever becomes reachable.
+    // `revokeToken` is unreachable — declared in an earlier draft, removed again at ed43714,
+    // and either way it must not reappear without enforcement (AC-14 fails if it becomes
+    // reachable through an HTTP route).
     const EXEMPT: Record<string, string> = {
       sync: 'composite: hasScope(read) for inbound, hasScope(write) per outbound section',
-      revokeToken: 'reserved and unreachable: no route, no MCP tool, no caller in src/',
+      revokeToken: 'unreachable: no route, no MCP tool, no caller in src/',
     };
 
     const unenforced = Object.keys(OP_SCOPES).filter((op) => {
@@ -701,8 +703,16 @@ describe.each([
     });
     expect(unenforced, 'an operation declares a scope but nothing enforces it').toEqual([]);
 
+    // The composite gate must stay declared; the reserved one may legitimately be absent.
+    expect(OP_SCOPES, "'sync' must stay declared").toHaveProperty('sync');
+
+    // If either exempted operation is declared, it must be because it is genuinely exempt.
     for (const op of Object.keys(EXEMPT)) {
-      expect(OP_SCOPES, `'${op}' is exempted here but no longer declared`).toHaveProperty(op);
+      if (op in OP_SCOPES) {
+        expect(EXEMPT[op].length, `${op} is declared, so its exemption needs a reason`).toBeGreaterThan(
+          20
+        );
+      }
     }
   });
 

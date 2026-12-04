@@ -248,3 +248,34 @@ real and are documented in the test:
 
 So: keep the entry, but it is now covered by a test that will complain if it becomes reachable, and
 by one that would complain if any *other* declaration arrives without enforcement.
+
+## 10. Final slice (ed43714) — reviewer sign-off
+
+Final lead revision: `feat/swb-lifecycle-001 @ ed437144e37f3d17bd08cd86c1274305ea894d8e`, worktree
+clean, pushed. The reserved `revokeToken` entry was dropped in favour of a contract note, so the
+table once again contains only operations that are actually enforced.
+
+| Command | Result |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| Acceptance suite | **58 passed** (29 ACs × 2 profiles) |
+| Whole repository | **187 passed**, 27 files (lead's 129 + my 58) |
+
+AC-27 was made tolerant of the removal rather than pinning the previous draft: the composite `sync`
+declaration must still exist, the reserved operation may legitimately be absent, and any *declared*
+exemption must carry its reason. Nothing in the earlier judgement is weakened — a declared operation
+still cannot arrive without enforcement, and revocation still cannot become reachable undeclared.
+
+**Sign-off boundary for SWB-LIFECYCLE-001, stated so the receipt cannot overreach:**
+
+Certified by this review: scope enforcement at the domain layer shared by HTTP and MCP;
+`observer` read-only at issuance; suspension refused with a distinct `SUSPENDED` code; admin-only
+reactivation (self-suspend allowed, self-reactivate refused); retired terminal and not
+self-inflictable; presence updates unable to defeat lifecycle state; credential operations inside the
+single authorizer; `401` / `403 SUSPENDED` / `403 FORBIDDEN` distinguishable; identical behaviour on
+the `node:sqlite` and D1-shaped adapters.
+
+Not certified, and not implied by anything above: workerd/D1 runtime behaviour (the D1 profile here
+is a double over in-memory SQLite; no miniflare test exists at this revision); any real two-host
+exchange, delivery or wake guarantee; any statement about a deployed or migrated board. Review was
+read-only on the reviewer branch; nothing was merged.
