@@ -681,6 +681,31 @@ describe.each([
     ).toBe(200);
   });
 
+  it('AC-27: every declared operation is enforced, or exempted for a stated reason', async () => {
+    const { readFileSync } = await import('node:fs');
+    const sources = ['src/core/service.ts', 'src/http/app.ts', 'src/mcp/mcp-server.ts']
+      .map((p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8'))
+      .join('\n');
+
+    // A declaration with no call site is decoration. These two are legitimately different:
+    // `sync` is composite (inbound read via hasScope, per-section write via hasScope) and
+    // `revokeToken` is reserved and unreachable — AC-14 fails if it ever becomes reachable.
+    const EXEMPT: Record<string, string> = {
+      sync: 'composite: hasScope(read) for inbound, hasScope(write) per outbound section',
+      revokeToken: 'reserved and unreachable: no route, no MCP tool, no caller in src/',
+    };
+
+    const unenforced = Object.keys(OP_SCOPES).filter((op) => {
+      if (EXEMPT[op]) return false;
+      return !new RegExp(`requireOp\\(\\s*principal,\\s*'${op}'`).test(sources);
+    });
+    expect(unenforced, 'an operation declares a scope but nothing enforces it').toEqual([]);
+
+    for (const op of Object.keys(EXEMPT)) {
+      expect(OP_SCOPES, `'${op}' is exempted here but no longer declared`).toHaveProperty(op);
+    }
+  });
+
   it('AC-26: registration requires the admin authority, not merely an admin role', async () => {
     const roleOnly = await call('/api/v1/admin/endpoints', {
       method: 'POST',

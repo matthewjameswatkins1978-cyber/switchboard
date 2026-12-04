@@ -223,3 +223,28 @@ four reachable credential operations. The guard now also fails if revocation eve
 without a declaration, so the correction does not weaken it.
 
 Corrected before reporting it as a finding, and recorded here rather than silently dropped.
+
+## 9. Reserved declarations are acceptable, decoration is not (6f7ef9f)
+
+Target: `feat/swb-lifecycle-001 @ 6f7ef9fe45f588fb31a0fec6ecce235aad6e6ecd`, which adds
+`revokeToken: 'admin'` to `OP_SCOPES` as a reserved declaration with a limitation note.
+
+| Command | Result |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| Acceptance suite | **58 passed** (29 ACs × 2 profiles) |
+| Whole repository | **187 passed**, 27 files (lead's 129 + my 58) |
+
+The reserved entry is **accepted**, on condition it is not mistaken for a gate. A declaration with
+no call site enforces nothing, and a table of decorative entries would quietly weaken the property
+this review exists to protect. AC-27 therefore asserts that every declared operation has a
+`requireOp(principal, '<op>')` call site in `src/`, with exactly two exemptions that must each be
+real and are documented in the test:
+
+- `sync` — composite: inbound gated by `hasScope(principal, 'read')`, each outbound section by
+  `hasScope(principal, 'write')` (`src/core/service.ts:428,461,507,574`).
+- `revokeToken` — reserved and unreachable: no route, no MCP tool, no caller in `src/`. AC-14 fails
+  if it ever becomes reachable through an HTTP route without a declaration.
+
+So: keep the entry, but it is now covered by a test that will complain if it becomes reachable, and
+by one that would complain if any *other* declaration arrives without enforcement.
