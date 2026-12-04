@@ -417,12 +417,31 @@ export function createSwitchboardApp(deps: AppDependencies) {
     return c.json(report);
   });
 
-  // Endpoint retirement
+  // Endpoint retirement (admin only; enforced in the service layer)
   app.post('/api/v1/admin/endpoints/:id/retire', async (c) => {
     const principal = await requirePrincipal(c);
     const targetEndpointId = c.req.param('id');
     const body = await c.req.json().catch(() => ({}));
     const result = await svc.retireEndpoint(principal, targetEndpointId, body.reason);
+    return c.json(result);
+  });
+
+  // Endpoint suspension (admin or self; enforced in the service layer).
+  // Suspension is credential-plane: authenticate() rejects tokens of
+  // suspended endpoints with SUSPENDED until reactivation.
+  app.post('/api/v1/admin/endpoints/:id/suspend', async (c) => {
+    const principal = await requirePrincipal(c);
+    const targetEndpointId = c.req.param('id');
+    const body = await c.req.json().catch(() => ({}));
+    const result = await svc.suspendEndpoint(principal, targetEndpointId, body.reason);
+    return c.json(result);
+  });
+
+  // Endpoint reactivation (admin only; enforced in the service layer)
+  app.post('/api/v1/admin/endpoints/:id/reactivate', async (c) => {
+    const principal = await requirePrincipal(c);
+    const targetEndpointId = c.req.param('id');
+    const result = await svc.reactivateEndpoint(principal, targetEndpointId);
     return c.json(result);
   });
 

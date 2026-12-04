@@ -87,7 +87,7 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_seq ON message_deliveries(pr
 CREATE TABLE IF NOT EXISTS endpoint_status (
   endpoint_id TEXT PRIMARY KEY REFERENCES endpoints(id) ON DELETE CASCADE,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  state TEXT NOT NULL CHECK (state IN ('available', 'busy', 'waiting', 'stale', 'offline', 'retired')),
+  state TEXT NOT NULL CHECK (state IN ('available', 'busy', 'waiting', 'stale', 'offline', 'retired', 'suspended')),
   description TEXT,
   revision INTEGER NOT NULL DEFAULT 1,
   last_heartbeat_at INTEGER NOT NULL,
@@ -176,4 +176,35 @@ CREATE TABLE IF NOT EXISTS usage_accounting (
 
 export async function initializeSchema(db: DatabaseSession): Promise<void> {
   await db.exec(SCHEMA_SQL);
+  await ensureSuspendedState(db);
+}
+
+/**
+ * 0002: widen endpoint_status.state to admit 'suspended' on databases
+ * created before the suspended lifecycle state existed. Probes the live
+ * CHECK text and rebuilds the table only when needed; idempotent and
+ * single-statement per step for D1 compatibility.
+ */
+export async function ensureSuspendedState(db: DatabaseSession): Promise<boolean> {
+  const row = await db.queryFirst<{ sql: string | null }>(
+    `SELECT sql FROM sqlite_master WHERE name = 'endpoint_status'`
+  );
+  if (row?.sql?.includes("'suspended'")) return false;
+  await db.execute(`CREATE TABLE endpoint_status_new (
+  endpoint_id TEXT PRIMARY KEY REFERENCES endpoints(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  state TEXT NOT NULL CHECK (state IN ('available', 'busy', 'waiting', 'stale', 'offline', 'retired', 'suspended')),
+  description TEXT,
+  revision INTEGER NOT NULL DEFAULT 1,
+  last_heartbeat_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL
+)`);
+  await db.execute(`INSERT INTO endpoint_status_new
+  (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
+  SELECT endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by
+  FROM endpoint_status`);
+  await db.execute(`DROP TABLE endpoint_status`);
+  await db.execute(`ALTER TABLE endpoint_status_new RENAME TO endpoint_status`);
+  return true;
 }

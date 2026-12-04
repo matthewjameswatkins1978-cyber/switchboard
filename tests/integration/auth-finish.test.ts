@@ -67,7 +67,7 @@ describe('Auth finish: identity, expiry, overlapping issuance', () => {
     const res = await get('/api/v1/auth/identity', durableTok);
     const body = await res.json();
     expect(Object.keys(body).sort()).toEqual(
-      ['createdAt', 'endpointId', 'expiresAt', 'projectId', 'role', 'scopes'].sort()
+      ['createdAt', 'endpointId', 'expiresAt', 'projectId', 'role', 'scopes', 'state'].sort()
     );
     const raw = JSON.stringify(body);
     expect(raw).not.toContain(durableTok);
