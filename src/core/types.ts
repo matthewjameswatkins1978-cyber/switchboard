@@ -1,8 +1,8 @@
 export type Priority = 'urgent' | 'normal' | 'low';
 export type RecipientType = 'endpoint' | 'channel';
 export type DeliveryStatus = 'STORED' | 'RECEIVED' | 'ACKNOWLEDGED' | 'DEAD_LETTER';
-export type EndpointState = 'available' | 'busy' | 'waiting' | 'stale' | 'offline' | 'retired';
-export type EndpointRole = 'agent' | 'service' | 'human' | 'admin';
+export type EndpointState = 'available' | 'busy' | 'waiting' | 'stale' | 'offline' | 'retired' | 'suspended';
+export type EndpointRole = 'agent' | 'service' | 'human' | 'admin' | 'observer';
 
 export interface AuthPrincipal {
   endpointId: string;

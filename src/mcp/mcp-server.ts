@@ -308,5 +308,34 @@ export function createSwitchboardMcpServer(
     }
   );
 
+  // 16. suspend_endpoint (admin or self; domain layer enforces)
+  server.tool(
+    'suspend_endpoint',
+    {
+      endpoint_id: z.string().describe('Endpoint ID to suspend'),
+      reason: z.string().optional().describe('Reason for suspension'),
+    },
+    async (params) => {
+      const res = await service.suspendEndpoint(principal, params.endpoint_id, params.reason);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+      };
+    }
+  );
+
+  // 17. reactivate_endpoint (admin only; domain layer enforces)
+  server.tool(
+    'reactivate_endpoint',
+    {
+      endpoint_id: z.string().describe('Endpoint ID to reactivate'),
+    },
+    async (params) => {
+      const res = await service.reactivateEndpoint(principal, params.endpoint_id);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+      };
+    }
+  );
+
   return server;
 }

@@ -9,6 +9,22 @@ export async function sha256(text: string): Promise<string> {
   return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * Provisioning-time invariant: the observer role is read-only by
+ * definition. No credential for an observer endpoint may carry scopes
+ * beyond 'read', on issue or on rotation. Enforcement of scopes on
+ * every operation is the domain authorizer's job; this keeps the
+ * dangerous misconfiguration from being minted in the first place.
+ */
+function assertScopesAllowedForRole(role: string, scopes: string[]): void {
+  if (role === 'observer' && scopes.some((s) => s !== 'read')) {
+    throw new SwitchboardError(
+      'FORBIDDEN',
+      `Role 'observer' is read-only; scopes beyond 'read' cannot be issued`
+    );
+  }
+}
+
 export class AuthService {
   private db: DatabaseSession;
 
@@ -54,6 +70,20 @@ export class AuthService {
       throw new SwitchboardError('UNAUTHORIZED', 'Credential has expired');
     }
 
+    const endpointState = await this.db.queryFirst<{ state: string | null }>(
+      `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+      [row.endpoint_id, row.project_id]
+    );
+    if (endpointState?.state === 'suspended') {
+      throw new SwitchboardError(
+        'SUSPENDED',
+        'Endpoint is suspended — wait for reactivation instead of rotating or re-authenticating'
+      );
+    }
+    if (endpointState?.state === 'retired') {
+      throw new SwitchboardError('UNAUTHORIZED', 'Endpoint has been retired');
+    }
+
     let scopes: string[] = [];
     try {
       scopes = JSON.parse(row.scopes);
@@ -74,6 +104,7 @@ export class AuthService {
     projectId: string;
     role: EndpointRole;
     scopes: string[];
+    state: string;
     expiresAt: number | null;
     createdAt: number;
   }> {
@@ -89,11 +120,16 @@ export class AuthService {
     if (!row) {
       throw new SwitchboardError('UNAUTHORIZED', 'Invalid credentials');
     }
+    const statusRow = await this.db.queryFirst<{ state: string | null }>(
+      `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+      [principal.endpointId, principal.projectId]
+    );
     return {
       endpointId: principal.endpointId,
       projectId: principal.projectId,
       role: principal.role,
       scopes: principal.scopes,
+      state: statusRow?.state ?? 'available',
       expiresAt: row.expires_at,
       createdAt: row.created_at,
     };
@@ -147,6 +183,29 @@ export class AuthService {
     const tokenHash = await sha256(rawToken);
     const now = Date.now();
     const expiresAt = expiresInMs ? now + expiresInMs : null;
+
+    const targetRoleRow = await this.db.queryFirst<{ role: string }>(
+      `SELECT role FROM endpoints WHERE id = ? AND project_id = ?`,
+      [endpointId, projectId]
+    );
+    assertScopesAllowedForRole(targetRoleRow?.role ?? 'agent', scopes);
+
+    const lifecycle = await this.db.queryFirst<{ state: string | null }>(
+      `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+      [endpointId, projectId]
+    );
+    if (lifecycle?.state === 'suspended') {
+      throw new SwitchboardError(
+        'FORBIDDEN',
+        `Cannot issue credentials for suspended endpoint '${endpointId}'; reactivate it first`
+      );
+    }
+    if (lifecycle?.state === 'retired') {
+      throw new SwitchboardError(
+        'FORBIDDEN',
+        `Cannot issue credentials for retired endpoint '${endpointId}'`
+      );
+    }
 
     const existing = await this.db.queryFirst<{
       endpoint_id: string;
@@ -234,6 +293,11 @@ export class AuthService {
     const newTokenHash = await sha256(newToken);
     const newExpiresAt = options.newExpiresInMs ? now + options.newExpiresInMs : null;
     const scopes = options.scopes ?? ['read', 'write'];
+    const rotateTargetRole = await this.db.queryFirst<{ role: string }>(
+      `SELECT role FROM endpoints WHERE id = ? AND project_id = ?`,
+      [endpointId, projectId]
+    );
+    assertScopesAllowedForRole(rotateTargetRole?.role ?? 'agent', scopes);
 
     await this.db.transaction(async (tx) => {
       const endpoint = await tx.queryFirst<{ id: string }>(

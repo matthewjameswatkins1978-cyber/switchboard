@@ -32,7 +32,7 @@ describe('Auth finish: identity, expiry, overlapping issuance', () => {
 
     await authService.registerEndpoint(project, 'admin', 'Admin', 'admin');
     await authService.registerEndpoint(project, 'agent-a', 'Agent A', 'agent');
-    await authService.issueToken(project, 'admin', adminTok);
+    await authService.issueToken(project, 'admin', adminTok, ['read', 'write', 'admin']);
     await authService.issueToken(project, 'agent-a', durableTok); // no expiry
     await authService.issueToken(project, 'agent-a', expiringTok, ['read', 'write'], 3600000);
     await authService.issueToken(project, 'agent-a', expiredTok, ['read'], -3600000);
@@ -67,7 +67,7 @@ describe('Auth finish: identity, expiry, overlapping issuance', () => {
     const res = await get('/api/v1/auth/identity', durableTok);
     const body = await res.json();
     expect(Object.keys(body).sort()).toEqual(
-      ['createdAt', 'endpointId', 'expiresAt', 'projectId', 'role', 'scopes'].sort()
+      ['createdAt', 'endpointId', 'expiresAt', 'projectId', 'role', 'scopes', 'state'].sort()
     );
     const raw = JSON.stringify(body);
     expect(raw).not.toContain(durableTok);
