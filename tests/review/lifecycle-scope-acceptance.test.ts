@@ -23,14 +23,65 @@
  * has not published those route names/codes yet, and this reviewer will not invent a contract.
  */
 import { describe, it, expect, beforeEach } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
 import { SqliteAdapter } from '../../src/db/sqlite-adapter.js';
+import { D1Adapter, type D1DatabaseLike, type D1PreparedStatement } from '../../src/db/d1-adapter.js';
+import type { DatabaseSession } from '../../src/db/database.js';
 import { initializeSchema } from '../../src/db/schema.js';
 import { AuthService } from '../../src/auth/auth-service.js';
 import { SwitchboardService } from '../../src/core/service.js';
 import { createSwitchboardApp } from '../../src/http/app.js';
+import { createSwitchboardMcpServer } from '../../src/mcp/mcp-server.js';
 import { EndpointRoleSchema } from '../../src/core/schema.js';
+import { OP_SCOPES, SCOPES } from '../../src/core/authorize.js';
 
-describe('SWB-LIFECYCLE-001 scope enforcement and lifecycle', () => {
+/**
+ * Storage-profile parity. `d1-double` is the same D1-shaped double the repository uses elsewhere
+ * (tests/integration/lifecycle.test.ts): a D1DatabaseLike over in-memory SQLite. It proves the
+ * acceptance matrix holds for both adapters — it is NOT workerd/D1 evidence. No miniflare test
+ * exists in this repository at this revision.
+ */
+function createSimulatedD1(): D1DatabaseLike {
+  const rawDb = new DatabaseSync(':memory:');
+  rawDb.exec('PRAGMA foreign_keys = ON;');
+  const makeStmt = (query: string, boundParams: unknown[] = []): D1PreparedStatement => ({
+    bind(...values: unknown[]) {
+      return makeStmt(query, values);
+    },
+    async first<T = unknown>(): Promise<T | null> {
+      const stmt = rawDb.prepare(query);
+      return ((stmt.get(...(boundParams as any[])) ?? null) as T | null);
+    },
+    async all<T = unknown>(): Promise<{ results?: T[]; success: boolean; meta?: any }> {
+      const stmt = rawDb.prepare(query);
+      return { results: stmt.all(...(boundParams as any[])) as unknown as T[], success: true, meta: {} };
+    },
+    async run(): Promise<{ success: boolean; meta?: { changes?: number; last_row_id?: number | bigint } }> {
+      const stmt = rawDb.prepare(query);
+      const res = stmt.run(...(boundParams as any[]));
+      return { success: true, meta: { changes: Number(res.changes), last_row_id: res.lastInsertRowid } };
+    },
+  });
+  return {
+    prepare(query: string) {
+      return makeStmt(query);
+    },
+    async batch<T = unknown>(statements: D1PreparedStatement[]) {
+      const results: Array<{ results?: T[]; success: boolean; meta?: any }> = [];
+      for (const stmt of statements) results.push(await stmt.all<T>());
+      return results;
+    },
+    async exec(query: string) {
+      rawDb.exec(query);
+      return { count: 1, duration: 1 };
+    },
+  };
+}
+
+describe.each([
+  { profile: 'node:sqlite', createSession: () => new SqliteAdapter(':memory:') },
+  { profile: 'd1-double', createSession: () => new D1Adapter(createSimulatedD1()) },
+])('SWB-LIFECYCLE-001 scope enforcement and lifecycle [$profile]', ({ createSession }) => {
   const projectId = 'proj-lc-001';
 
   const tokenAgent = 'lc-agent-rw-token';
@@ -38,7 +89,7 @@ describe('SWB-LIFECYCLE-001 scope enforcement and lifecycle', () => {
   const tokenAdmin = 'lc-admin-rw-admin-token';
   const tokenAdminReadOnly = 'lc-admin-read-only-token';
 
-  let db: SqliteAdapter;
+  let db: DatabaseSession;
   let authService: AuthService;
   let service: SwitchboardService;
   let app: any;
@@ -67,7 +118,7 @@ describe('SWB-LIFECYCLE-001 scope enforcement and lifecycle', () => {
   });
 
   beforeEach(async () => {
-    db = new SqliteAdapter(':memory:');
+    db = createSession();
     await initializeSchema(db);
     authService = new AuthService(db);
     service = new SwitchboardService(db);
@@ -79,6 +130,7 @@ describe('SWB-LIFECYCLE-001 scope enforcement and lifecycle', () => {
     await authService.registerEndpoint(projectId, 'agent-obs', 'Observer', 'agent');
     await authService.registerEndpoint(projectId, 'agent-admin', 'Admin', 'admin');
     await authService.registerEndpoint(projectId, 'agent-admin-ro', 'Admin Read Only', 'admin');
+    await authService.registerEndpoint(projectId, 'agent-watch', 'Watcher', 'observer');
 
     await authService.issueToken(projectId, 'agent-a', tokenAgent, ['read', 'write']);
     await authService.issueToken(projectId, 'agent-b', 'lc-agent-b-rw-token', ['read', 'write']);
@@ -282,11 +334,253 @@ describe('SWB-LIFECYCLE-001 scope enforcement and lifecycle', () => {
 
   // --- Deferred until the lead publishes these shapes ------------------------
 
-  describe.skip('deferred: suspension / reactivation / coverage guard', () => {
-    it.todo('AC-13: MCP send/ack/retire obey the same domain authorizer as HTTP');
-    it.todo('AC-14: every HTTP route and MCP tool declares a required scope (default-deny)');
-    it.todo('AC-15: a suspended credential is refused with a distinct SUSPENDED code');
-    it.todo('AC-16: presence API cannot overwrite a suspended/retired lifecycle state');
-    it.todo('AC-19: revoked/expired (401), suspended (403 SUSPENDED), insufficient scope (403 FORBIDDEN+scope) are distinguishable');
+  // --- MCP parity: the same domain authorizer must gate both transports ------
+
+  const mcpCall = async (token: string, tool: string, args: Record<string, unknown>) => {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const principal = await authService.authenticate(token);
+    const server = createSwitchboardMcpServer(service, principal);
+    const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'review-probe', version: '0.0.0' }, { capabilities: {} });
+    await Promise.all([server.connect(serverT), client.connect(clientT)]);
+    try {
+      const result: any = await client.callTool({ name: tool, arguments: args });
+      const text = Array.isArray(result.content)
+        ? result.content.map((c: any) => c.text ?? '').join('\n')
+        : '';
+      return { isError: result.isError === true, text, content: result.content };
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  };
+
+  it('AC-13: MCP send is gated by the same write scope as HTTP', async () => {
+    const denied = await mcpCall(tokenReader, 'send_message', {
+      id: 'lc-mcp-send-1',
+      recipient_type: 'endpoint',
+      recipient_id: 'agent-b',
+      kind: 'task.dispatch.v1',
+      subject: 'MCP scope probe',
+      payload: JSON.stringify({ probe: true }),
+    });
+    expect(denied.isError, 'MCP send must fail with a read-only credential').toBe(true);
+    expect(denied.text).toMatch(/FORBIDDEN|write/i);
+
+    const allowed = await mcpCall(tokenAgent, 'send_message', {
+      id: 'lc-mcp-send-2',
+      recipient_type: 'endpoint',
+      recipient_id: 'agent-b',
+      kind: 'task.dispatch.v1',
+      subject: 'MCP scope probe allowed',
+      payload: JSON.stringify({ probe: true }),
+    });
+    expect(allowed.isError, 'a write credential must still be able to send over MCP').toBe(false);
+  });
+
+  it('AC-13b: MCP retire is admin-gated, not merely write-gated', async () => {
+    const denied = await mcpCall(tokenAgent, 'retire_endpoint', {
+      endpoint_id: 'agent-b',
+      reason: 'MCP retire probe',
+    });
+    expect(denied.isError, 'a non-admin write credential must not retire over MCP').toBe(true);
+    expect(denied.text).toMatch(/admin/i);
+  });
+
+  // --- Default-deny coverage guard ------------------------------------------
+
+  it('AC-14: every domain operation declares a scope and every declared scope is real', () => {
+    const prototype = Object.getOwnPropertyNames(SwitchboardService.prototype);
+    const asyncOps = prototype.filter((name) => {
+      if (name === 'constructor' || name.startsWith('_')) return false;
+      const descriptor = Object.getOwnPropertyDescriptor(SwitchboardService.prototype, name);
+      return typeof descriptor?.value === 'function' && descriptor.value.constructor.name === 'AsyncFunction';
+    });
+
+    const declared = Object.keys(OP_SCOPES);
+    // `processSingleMessage` is TS-private and reachable only through
+    // sendMessage() and the write-gated outbound loop in sync() (service.ts:158, 446).
+    const INTERNAL_ONLY = ['processSingleMessage'];
+    const undeclared = asyncOps.filter((op) => !declared.includes(op) && !INTERNAL_ONLY.includes(op));
+    expect(undeclared, 'every domain operation must declare a scope (default-deny)').toEqual([]);
+
+    for (const op of declared) {
+      expect(SCOPES as readonly string[], `OP_SCOPES declares an unknown scope for '${op}'`).toContain(
+        OP_SCOPES[op]
+      );
+    }
+
+    // Credential operations are authority-bearing: they must go through the same
+    // declaration table rather than ad-hoc role checks in the HTTP layer.
+    const credentialOps = ['issueToken', 'rotateToken', 'revokeToken'];
+    const undeclaredCredentials = credentialOps.filter((op) => !declared.includes(op));
+    expect(
+      undeclaredCredentials,
+      'credential operations must declare a required scope in the single authorizer'
+    ).toEqual([]);
+
+    // Contract: `dispatch` is reserved and deliberately not wired in this slice.
+    const dispatchOps = declared.filter((op) => OP_SCOPES[op] === 'dispatch');
+    expect(dispatchOps, 'dispatch must stay unwired until a dispatch operation exists').toEqual([]);
+  });
+
+  // --- Suspension is enforceable, distinct and non-self-clearable -----------
+
+  it('AC-15: a suspended credential is refused with SUSPENDED and works again after reactivation', async () => {
+    const suspended = await call('/api/v1/admin/endpoints/agent-b/suspend', {
+      method: 'POST',
+      token: tokenAdmin,
+      body: { reason: 'lifecycle acceptance' },
+    });
+    expect(suspended.status).toBe(200);
+
+    const refused = await call('/api/v1/inbox', { token: 'lc-agent-b-rw-token' });
+    expect(refused.status, 'a suspended credential must not read').toBe(403);
+    expect((await refused.json()).error.code).toBe('SUSPENDED');
+
+    const reactivated = await call('/api/v1/admin/endpoints/agent-b/reactivate', {
+      method: 'POST',
+      token: tokenAdmin,
+    });
+    expect(reactivated.status).toBe(200);
+
+    const allowed = await call('/api/v1/inbox', { token: 'lc-agent-b-rw-token' });
+    expect(allowed.status, 'reactivation must restore the same credential').toBe(200);
+  });
+
+  it('AC-16: presence cannot clear a suspension, and lifecycle states are not presence states', async () => {
+    await call('/api/v1/admin/endpoints/agent-b/suspend', {
+      method: 'POST',
+      token: tokenAdmin,
+      body: { reason: 'lifecycle acceptance' },
+    });
+
+    const attempt = await call('/api/v1/status', {
+      method: 'PUT',
+      token: 'lc-agent-b-rw-token',
+      body: { state: 'available', description: 'trying to self-clear' },
+    });
+    expect(attempt.status, 'a suspended endpoint must not be able to write presence').toBeGreaterThanOrEqual(400);
+
+    const stillSuspended = await call('/api/v1/inbox', { token: 'lc-agent-b-rw-token' });
+    expect(stillSuspended.status, 'suspension must survive the presence attempt').toBe(403);
+    expect((await stillSuspended.json()).error.code).toBe('SUSPENDED');
+
+    const override = await call('/api/v1/status', {
+      method: 'PUT',
+      token: tokenAdmin,
+      body: { state: 'suspended' },
+    });
+    expect(override.status, 'lifecycle states must not be settable through the presence API').toBeGreaterThanOrEqual(400);
+  });
+
+  it('AC-19: revoked, suspended and insufficient-scope failures are distinguishable', async () => {
+    const revokedToken = 'lc-agent-b-revoked-token';
+    await authService.issueToken(projectId, 'agent-b', revokedToken, ['read', 'write']);
+    await authService.revokeToken(revokedToken);
+
+    const revoked = await call('/api/v1/inbox', { token: revokedToken });
+    expect(revoked.status, 'revoked is a re-authentication failure').toBe(401);
+    expect((await revoked.json()).error.code).toBe('UNAUTHORIZED');
+
+    await call('/api/v1/admin/endpoints/agent-b/suspend', {
+      method: 'POST',
+      token: tokenAdmin,
+      body: { reason: 'lifecycle acceptance' },
+    });
+    const suspended = await call('/api/v1/inbox', { token: 'lc-agent-b-rw-token' });
+    expect(suspended.status, 'suspended is a wait-and-retry failure').toBe(403);
+    const suspendedBody = await suspended.json();
+    expect(suspendedBody.error.code).toBe('SUSPENDED');
+    expect(suspendedBody.error.code).not.toBe('UNAUTHORIZED');
+
+    const insufficient = await call('/api/v1/messages', {
+      method: 'POST',
+      token: tokenReader,
+      body: message(),
+    });
+    expect(insufficient.status, 'insufficient scope is an authority failure').toBe(403);
+    const insufficientBody = await insufficient.json();
+    expect(insufficientBody.error.code).toBe('FORBIDDEN');
+    expect(insufficientBody.error.message).toMatch(/write/i);
+  });
+
+  // --- Sync must stay usable for read-only callers --------------------------
+
+  it('AC-18: sync denies outbound writes per item without blocking inbound reads', async () => {
+    const sent = await call('/api/v1/messages', { method: 'POST', token: tokenAgent, body: message({ recipientId: 'agent-obs' }) });
+    expect(sent.status).toBe(201);
+
+    const res = await call('/api/v1/sync', {
+      method: 'POST',
+      token: tokenReader,
+      body: { outgoingMessages: [message({ id: 'lc-sync-out-1' })] },
+    });
+    expect(res.status, 'sync itself must remain available to a read-only caller').toBe(200);
+    const body = await res.json();
+    const error = (body.errors ?? []).find((e: any) => e.id === 'lc-sync-out-1');
+    expect(error, 'the outbound item must be refused per item').toBeTruthy();
+    expect(error.code).toBe('FORBIDDEN');
+    expect(Array.isArray(body.inboundMessages), 'inbound delivery still works').toBe(true);
+    expect(body.storedReceipts, 'the denied item must not produce a receipt').toEqual([]);
+
+    const leaked = await db.queryFirst<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM messages WHERE id = ?`,
+      ['lc-sync-out-1']
+    );
+    expect(leaked?.n ?? 0, 'a denied outbound item must not be stored').toBe(0);
+  });
+
+  // --- Observer is readonly by construction, not by convention --------------
+
+  it('AC-20: an observer credential cannot be issued with write, even when write is requested', async () => {
+    let issued = true;
+    try {
+      await authService.issueToken(projectId, 'agent-watch', 'lc-observer-write-attempt', ['read', 'write']);
+    } catch {
+      issued = false;
+    }
+
+    const res = await call('/api/v1/messages', {
+      method: 'POST',
+      token: 'lc-observer-write-attempt',
+      body: message(),
+    });
+    if (!issued) {
+      expect(res.status, 'a refused observer write token must not authenticate').toBe(401);
+      return;
+    }
+
+    expect(res.status, 'observer must remain read-only after issuance').toBe(403);
+    expect((await res.json()).error.code).toBe('FORBIDDEN');
+  });
+
+  // --- Suspension is self-service safe and reactivation is not --------------
+
+  it('AC-21: an endpoint may suspend itself but cannot reactivate itself', async () => {
+    const selfSuspend = await call('/api/v1/admin/endpoints/agent-b/suspend', {
+      method: 'POST',
+      token: 'lc-agent-b-rw-token',
+      body: { reason: 'self suspension for maintenance' },
+    });
+    expect(selfSuspend.status, 'self-suspend must be allowed').toBe(200);
+
+    const blocked = await call('/api/v1/inbox', { token: 'lc-agent-b-rw-token' });
+    expect(blocked.status).toBe(403);
+    expect((await blocked.json()).error.code).toBe('SUSPENDED');
+
+    const selfReactivate = await call('/api/v1/admin/endpoints/agent-b/reactivate', {
+      method: 'POST',
+      token: 'lc-agent-b-rw-token',
+    });
+    expect(selfReactivate.status, 'self-reactivation would defeat suspension').toBe(403);
+
+    const adminReactivate = await call('/api/v1/admin/endpoints/agent-b/reactivate', {
+      method: 'POST',
+      token: tokenAdmin,
+    });
+    expect(adminReactivate.status).toBe(200);
+    expect((await call('/api/v1/inbox', { token: 'lc-agent-b-rw-token' })).status).toBe(200);
   });
 });

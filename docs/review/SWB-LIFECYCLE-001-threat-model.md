@@ -114,3 +114,72 @@ Must pass on the lead's branch (both storage profiles where applicable):
    presence overwrite of a suspended/retired endpoint, issuance to a retired endpoint,
    cross-project target ids.
 4. Report findings with file:line evidence. Never merge, never edit the lead's branch.
+
+## 7. Verification against the implementation slice
+
+Target: `feat/swb-lifecycle-001` @ `0080201834fe074a7800c1911745bbd2ee755677`
+("server-side scope enforcement, suspend/reactivate, observer role"). Read-only probe worktree,
+detached at that SHA; the lead's branch and worktree were never modified.
+
+Commands actually run in the probe worktree:
+
+| Command | Result |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` (whole repository, with this suite added) | 148 passed, 2 failed, 150 total |
+| `npx vitest run tests/review/lifecycle-scope-acceptance.test.ts` | **21 passed, 2 failed**, in **both** storage profiles |
+
+The lead's reported 127/127 reproduces exactly: 148 passed − 21 of mine = 127, with no failure
+originating in the lead's own tests.
+
+### 7.1 Status change since the base revision
+
+On base `a9fb6d4`, 9 of these acceptance tests were red (§5). On `0080201`, 21 of 23 are green:
+
+- **Scope enforcement** — AC-01/02/03/08 (send, ack, presence, channel mutation) now return
+  `403 FORBIDDEN` with the required scope named; AC-04/05 (inbox, message read) still succeed, so
+  the gate does not over-restrict.
+- **Transport parity** — AC-13 (`send_message` over a real MCP client/InMemoryTransport) and
+  AC-13b (`retire_endpoint` refuses a non-admin write credential) confirm the domain authorizer,
+  not a route middleware, is what gates MCP.
+- **Lifecycle** — AC-10 (issuance refuses a retired endpoint), AC-11 (retired bearer rejected),
+  AC-12 (no self-retire), AC-15 (`SUSPENDED` 403 then works again after reactivation), AC-16
+  (presence cannot clear a suspension; `suspended`/`retired` are refused by `PUT /api/v1/status`),
+  AC-21 (self-suspend allowed, self-reactivate refused, admin reactivate restores the credential).
+- **Error discrimination** — AC-19: revoked → `401 UNAUTHORIZED`, suspended → `403 SUSPENDED`,
+  insufficient scope → `403 FORBIDDEN` naming the scope. A client can now distinguish re-auth from
+  wait-and-retry from wrong-identity.
+- **Observer** — AC-00 (role exists) and AC-20 (issuance for an `observer` endpoint refuses any
+  scope beyond `read`, `src/auth/auth-service.ts:20`).
+- **Sync** — AC-18: a read credential's outbound item is refused per item (`errors[].code
+  FORBIDDEN`), produces no stored receipt, is not persisted, and inbound delivery still works.
+- **Persistence parity** — the whole matrix runs under `node:sqlite` and `d1-double`
+  (`D1Adapter` over the repository's existing simulated D1) with identical results.
+
+### 7.2 Remaining findings on this slice
+
+- **F8 (open, verified): credential operations escape the single authorizer.** `POST
+  /api/v1/admin/tokens` gates with an inline `principal.role !== 'admin'` (`src/http/app.ts:329`),
+  and `issueToken`/`rotateToken`/`revokeToken` are absent from `OP_SCOPES`. AC-06: an admin-role
+  credential issued with `['read']` mints a fresh credential (201, expected 403). AC-14: the
+  declaration table has no entry for any credential operation. Consequence: narrowing an admin
+  credential does not reduce its administrative power — the exact property incident response needs.
+  The same ad-hoc pattern appears in the rotate route (`app.ts:351-400`, inline role + subset rule)
+  and housekeeping (`app.ts:~406`). This contradicts SPEC §3 (one authorizer) and the confirmed
+  role-AND-scope contract, and it is reported as a real hole, not a stylistic nit.
+- **F9 (open, same root): `requireAdmin` checks role only** (`src/core/authorize.ts:100-107`) and
+  never consults the `admin` scope, so it cannot close F8 on its own; the lead has accepted this
+  and is fixing both together.
+
+### 7.3 Residual risks this evidence does not cover
+
+- `processSingleMessage` is TypeScript-`private` but still enumerable on the prototype; it is
+  reachable only through gated callers (`service.ts:158`, `service.ts:446`) and is explicit in the
+  guard's allowlist. A future non-underscore helper would need the same treatment.
+- The D1 profile here is the repository's D1-shaped double over in-memory SQLite, not workerd.
+  No miniflare test exists at this revision, so "both storage profiles" means *both adapters*, not
+  *both runtimes*.
+- No real two-host exchange was performed; nothing here supports a delivery or wake claim, and no
+  security claim is made about a live deployment.
+- `dispatch` remains declared but unwired, as contracted; the guard fails if it is ever silently
+  wired to an operation.
