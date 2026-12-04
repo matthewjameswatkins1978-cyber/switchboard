@@ -279,3 +279,94 @@ Not certified, and not implied by anything above: workerd/D1 runtime behaviour (
 is a double over in-memory SQLite; no miniflare test exists at this revision); any real two-host
 exchange, delivery or wake guarantee; any statement about a deployed or migrated board. Review was
 read-only on the reviewer branch; nothing was merged.
+
+## 11. Real-runtime verification and rollback audit (2026-12-04)
+
+This section supersedes the workerd/D1 sentence in section 10. The release head
+`afb3676111c1fedfb3764c4310084c30889104ce` was exercised against a real Workers runtime (`workerd`,
+through `wrangler dev` / `unstable_dev`) and a real local D1 database, not only the D1-shaped double.
+
+Evidence: `tests/review/lifecycle-real-worker.test.ts`, run as
+`SWB_REAL_WORKER=1 npx vitest run tests/review/lifecycle-real-worker.test.ts` ->
+`Test Files 1 passed (1)` / `Tests 1 passed (1)`, 26.8 s, Windows, node v24.19.0. The file is gated
+behind that environment variable so it never races other wrangler-local tests.
+
+Verified in the real runtime, in this order:
+
+- applied `0001_initial_schema.sql` only; the live `sqlite_master.sql` for `endpoint_status`
+  contains no `'suspended'`;
+- started the Worker and requested `/health` (200); the live DDL still contains no `'suspended'`,
+  because the Worker entrypoint never calls `initializeSchema`/`ensureSuspendedState`
+  (`src/server/node-server.ts:28` is the only caller in `src/`);
+- `POST /api/v1/admin/endpoints/:id/suspend` then returned
+  `500 {"error":{"code":"INTERNAL_ERROR","message":"D1_ERROR: CHECK constraint failed: state IN ('available','busy','waiting','stale','offline','retired'): SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_CHECK)"}}`;
+- applied `0002_suspended_state.sql`; the live DDL then contains `'suspended'`, suspend returned
+  200 and the state became `suspended`;
+- the suspended endpoint's own bearer got `403` with code `SUSPENDED` on `GET /api/v1/inbox`;
+- a credential whose endpoint has `role: admin` but scopes `['read','write']` got `403 FORBIDDEN`
+  on `POST /api/v1/admin/tokens` - F9 holds in the real runtime, not only on the double;
+- reactivation returned 200 and the same bearer then got 200 from `/api/v1/inbox`.
+
+### F10 (open, release-relevant): no documented or automated Worker-path step applies the lifecycle migration
+
+`wrangler.toml` declares `migrations_dir`, but `wrangler deploy` does not apply migrations, the
+Worker never applies them, and the documented deployment recipe (`README.md` 155-166:
+`d1 create` -> set the database id -> `wrangler deploy`) has no migration step. Consequence, proven
+above: on an existing board, `suspend` and therefore `reactivate` fail with a 500 `INTERNAL_ERROR`
+after this slice is deployed, while every test on the D1-shaped double passes. A release gate has to
+carry an explicit operator step
+(`npx wrangler d1 execute switchboard-db --remote --file=src/db/migrations/0002_suspended_state.sql`)
+with or before the deploy, and the integration note (`docs/SWB-LIFECYCLE-001-integration.md`) should
+say so; it currently does not mention migrations at all.
+
+Two further properties of that step, read from the same files:
+
+- `src/db/migrations/0002_suspended_state.sql` is not re-runnable: it creates `endpoint_status_new`
+  unconditionally, so a second execution fails. Its TypeScript twin `ensureSuspendedState`
+  (`src/db/schema.ts:187`) probes `sqlite_master` first and is idempotent. The `.sql` file and the
+  code path do not share that property.
+- `wrangler d1 migrations apply` is not a safe substitute on an existing board unless `0001` was
+  applied through Wrangler's own migration records; the documented path applies schema by hand, so
+  Wrangler would try to re-run `0001` (it is `CREATE TABLE IF NOT EXISTS` throughout, which limits
+  the damage, but the tracking state is still wrong).
+
+### F11 (open, process): there was no hosted CI, and the first hosted run fails on Linux for a pre-existing reason
+
+The repository had no workflow files, no check runs and no Actions history for the release head, so
+PR #6 and PR #7 carried empty status rollups. A review-only branch `ci/lifecycle-gate-verify`
+(draft PR #8, base `feat/swb-lifecycle-001`, cut from the exact release head) adds
+`.github/workflows/ci.yml`: `npm ci`, `npm run typecheck`, `npm test` on `ubuntu-latest` and
+`windows-latest`, triggered by `pull_request` and `workflow_dispatch` only - deliberately no `push`
+trigger. First run 47264724759:
+
+- `verify (windows-latest)`: success;
+- `verify (ubuntu-latest)`: failure, `npm test` exit 1, 186 passed / 1 skipped, with
+  `tests/adversarial/chatgpt-oauth.test.ts` failing as
+  `MiniflareCoreError [ERR_RUNTIME_FAILURE]: The Workers runtime failed to start` plus a workerd
+  `internal error; reference = e7qdacuonf26q19iajfank4i`, retried twice. The same file passes on
+  Windows, and `tests/adversarial/swb004-terrorbat.test.ts` (real `wrangler dev` Worker with a local
+  D1 binding: `env.DB (switchboard-db) D1 Database local`, `Ready on http://127.0.0.1:34357`) passes
+  on both operating systems.
+
+That failure is a harness/platform defect in one test file at the release head, not a lifecycle-slice
+regression: `chatgpt-oauth.test.ts` is untouched by this slice. It still means a required hosted gate
+cannot be green on Linux as the tree stands, so it must be triaged or explicitly scoped out before CI
+is treated as a release gate. Root cause was not established here; the reviewer had no Linux host.
+
+### Rollback audit: older code against new data
+
+Checked against `a9fb6d472682219b7ddffe9c600c244b68d655d8` (the parent head), not assumed:
+
+| Surface | New data after the slice | Old code behaviour | Verdict |
+| --- | --- | --- | --- |
+| `endpoint_status.state` CHECK | widened to allow `'suspended'` | `SCHEMA_SQL` is `CREATE TABLE IF NOT EXISTS`, so the widened table is left alone | safe |
+| rows with `state='suspended'` | present | `authenticate()` never reads `endpoint_status`, and `updateStatus` would overwrite presence | **authority restored silently** - a suspended identity authenticates again |
+| `role='observer'` rows | present | `EndpointRoleSchema` lacks `'observer'`, but it is only used for request bodies; read paths return raw strings | safe; old code would refuse new observer registrations |
+| credentials carrying `admin` scope | present after the required reissue | scopes are parsed as free strings and old code never requires `admin` | authentication safe; rollback also reopens F8/F9 (role-only admin) while it lasts |
+| migration files | `0002` applied once | nothing re-runs it, and by hand it is not re-runnable | safe, not repeatable |
+
+A rollback is therefore data-compatible but **not authority-compatible**: before rolling back, the
+operator must either reactivate the suspended identities (accepting their return) or retire them
+(terminal), and must accept that credential issuance reverts to role-only checks until the fix is
+redeployed.
+
