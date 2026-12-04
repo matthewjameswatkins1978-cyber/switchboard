@@ -66,6 +66,7 @@ describe('lifecycle authorizer', () => {
     expect(OP_SCOPES.housekeeping).toBe('admin');
     expect(OP_SCOPES.rotateToken).toBe('admin');
     expect(OP_SCOPES.registerEndpoint).toBe('admin');
+    expect(OP_SCOPES.revokeToken).toBe('admin');
   });
 
   it('refuses unknown operations closed (fail-closed authorizer)', () => {

@@ -63,6 +63,12 @@ export const OP_SCOPES: Record<string, Scope> = {
   housekeeping: 'admin',
   rotateToken: 'admin',
   registerEndpoint: 'admin',
+  // Reserved declaration, not an enforced gate: revokeToken takes no
+  // principal and has no transport exposure (no route or MCP tool calls
+  // it), so there is no call site to gate. Any future exposure MUST call
+  // requireOp(principal, 'revokeToken'); the table alone cannot enforce
+  // call sites, only declare the intended scope.
+  revokeToken: 'admin',
 };
 
 /** Role to default-scope mapping for newly issued credentials. */
