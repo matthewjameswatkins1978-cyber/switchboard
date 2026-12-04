@@ -44,3 +44,26 @@ jobs:
 
       - name: Tests
         run: npm test
+
+  real-runtime:
+    name: real workerd + D1 (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      # Runs the Worker on workerd against a real local D1 instead of the
+      # in-memory D1-shaped double, and records whether the Worker path applies
+      # the lifecycle migration itself (it does not).
+      - name: Real runtime lifecycle verification
+        run: npx vitest run tests/review/lifecycle-real-worker.test.ts
+        env:
+          SWB_REAL_WORKER: '1'
