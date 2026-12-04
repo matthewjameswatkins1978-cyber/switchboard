@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { AuthService, sha256 } from '../auth/auth-service.js';
 import { SwitchboardService } from '../core/service.js';
 import { SwitchboardError } from '../core/errors.js';
+import { requireAdmin, requireOp } from '../core/authorize.js';
 import { MetricsCollector } from '../core/metrics.js';
 import { renderDashboardHtml } from './dashboard.js';
 import {
@@ -315,9 +316,8 @@ export function createSwitchboardApp(deps: AppDependencies) {
 
   app.post('/api/v1/admin/endpoints', async (c) => {
     const principal = await requirePrincipal(c);
-    if (principal.role !== 'admin') {
-      throw new SwitchboardError('FORBIDDEN', 'Admin privileges required');
-    }
+    requireAdmin(principal, 'registerEndpoint');
+    requireOp(principal, 'registerEndpoint');
     const body = await c.req.json();
     const parsed = CreateEndpointSchema.parse(body);
     await auth.registerEndpoint(principal.projectId, parsed.id, parsed.name, parsed.role);
@@ -326,9 +326,8 @@ export function createSwitchboardApp(deps: AppDependencies) {
 
   app.post('/api/v1/admin/tokens', async (c) => {
     const principal = await requirePrincipal(c);
-    if (principal.role !== 'admin') {
-      throw new SwitchboardError('FORBIDDEN', 'Admin privileges required');
-    }
+    requireAdmin(principal, 'issueToken');
+    requireOp(principal, 'issueToken');
     const body = await c.req.json();
     if (!body.endpointId || !body.token) {
       throw new SwitchboardError('INVALID_INPUT', 'endpointId and token are required');
@@ -356,11 +355,13 @@ export function createSwitchboardApp(deps: AppDependencies) {
     }
     const targetEndpointId = body.endpointId ?? principal.endpointId;
     const isAdmin = principal.role === 'admin';
-    if (!isAdmin && targetEndpointId !== principal.endpointId) {
-      throw new SwitchboardError(
-        'FORBIDDEN',
-        'Permission denied to rotate credentials for another endpoint'
-      );
+    if (targetEndpointId !== principal.endpointId) {
+      // Rotating another endpoint's credential is an admin operation:
+      // requires admin role AND the explicitly issued admin scope.
+      // Self-service renewal stays governed by the presented-credential
+      // and no-escalation rules below.
+      requireAdmin(principal, 'rotateToken');
+      requireOp(principal, 'rotateToken');
     }
     let scopes: string[];
     if (body.scopes !== undefined) {
@@ -404,9 +405,8 @@ export function createSwitchboardApp(deps: AppDependencies) {
   // Housekeeping
   app.post('/api/v1/admin/housekeeping', async (c) => {
     const principal = await requirePrincipal(c);
-    if (principal.role !== 'admin') {
-      throw new SwitchboardError('FORBIDDEN', 'Admin privileges required for housekeeping');
-    }
+    requireAdmin(principal, 'housekeeping');
+    requireOp(principal, 'housekeeping');
     const body = await c.req.json().catch(() => ({}));
     const report = await runHousekeeping(db, {
       projectId: principal.projectId,
@@ -467,24 +467,24 @@ export function createSwitchboardApp(deps: AppDependencies) {
   // Backups
   app.post('/api/v1/admin/backups', async (c) => {
     const principal = await requirePrincipal(c);
-    if (principal.role !== 'admin') {
-      throw new SwitchboardError('FORBIDDEN', 'Admin privileges required');
-    }
+    requireAdmin(principal, 'createScheduledBackup');
+    requireOp(principal, 'createScheduledBackup');
     const backup = await svc.createScheduledBackup(principal.projectId);
     return c.json(backup, 201);
   });
 
   app.get('/api/v1/admin/backups', async (c) => {
     const principal = await requirePrincipal(c);
-    if (principal.role !== 'admin') {
-      throw new SwitchboardError('FORBIDDEN', 'Admin privileges required');
-    }
+    requireAdmin(principal, 'listBackups');
+    requireOp(principal, 'listBackups');
     const backups = await svc.listBackups(principal);
     return c.json({ backups });
   });
 
   app.post('/api/v1/admin/backups/:id/restore', async (c) => {
     const principal = await requirePrincipal(c);
+    requireAdmin(principal, 'restoreFromBackup');
+    requireOp(principal, 'restoreFromBackup');
     const backupId = c.req.param('id');
     const result = await svc.restoreFromBackup(principal, backupId);
     return c.json(result);
@@ -492,9 +492,8 @@ export function createSwitchboardApp(deps: AppDependencies) {
 
   app.post('/api/v1/admin/backups/restore-file', async (c) => {
     const principal = await requirePrincipal(c);
-    if (principal.role !== 'admin') {
-      throw new SwitchboardError('FORBIDDEN', 'Admin privileges required');
-    }
+    requireAdmin(principal, 'importData');
+    requireOp(principal, 'importData');
     const body = await c.req.json();
     const result = await svc.importData(principal, body);
     return c.json(result);
@@ -509,9 +508,7 @@ export function createSwitchboardApp(deps: AppDependencies) {
 
   app.put('/api/v1/admin/budget', async (c) => {
     const principal = await requirePrincipal(c);
-    if (principal.role !== 'admin') {
-      throw new SwitchboardError('FORBIDDEN', 'Admin privileges required');
-    }
+    requireAdmin(principal, 'setBudgetLimits');
     const body = await c.req.json();
     await BudgetManager.getInstance().setLimits(db, principal.projectId, body);
     const report = await BudgetManager.getInstance().getReport(db, principal.projectId);

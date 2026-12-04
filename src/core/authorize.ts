@@ -53,6 +53,16 @@ export const OP_SCOPES: Record<string, Scope> = {
   createScheduledBackup: 'admin',
   listBackups: 'admin',
   restoreFromBackup: 'admin',
+  // Non-service operations governed by the same table: credential issuance,
+  // rotation across endpoints, registration, and housekeeping bypass service
+  // methods, so their routes enforce these declarations directly instead of
+  // growing a second implementation. Self-service rotation (renewing the
+  // presented credential within its own scopes) is credential-bound rather
+  // than scope-bound and does not consult this entry.
+  issueToken: 'admin',
+  housekeeping: 'admin',
+  rotateToken: 'admin',
+  registerEndpoint: 'admin',
 };
 
 /** Role to default-scope mapping for newly issued credentials. */
@@ -101,4 +111,8 @@ export function requireAdmin(principal: AuthPrincipal, op: string): void {
       `Operation '${op}' requires admin role`
     );
   }
+  // Role alone never authorises: admin operations additionally require the
+  // explicitly issued 'admin' scope. A narrowed read-only admin credential
+  // must not mint tokens, retire, reactivate, restore or reconfigure.
+  requireScope(principal, 'admin', op);
 }

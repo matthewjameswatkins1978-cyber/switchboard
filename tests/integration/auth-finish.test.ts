@@ -32,7 +32,7 @@ describe('Auth finish: identity, expiry, overlapping issuance', () => {
 
     await authService.registerEndpoint(project, 'admin', 'Admin', 'admin');
     await authService.registerEndpoint(project, 'agent-a', 'Agent A', 'agent');
-    await authService.issueToken(project, 'admin', adminTok);
+    await authService.issueToken(project, 'admin', adminTok, ['read', 'write', 'admin']);
     await authService.issueToken(project, 'agent-a', durableTok); // no expiry
     await authService.issueToken(project, 'agent-a', expiringTok, ['read', 'write'], 3600000);
     await authService.issueToken(project, 'agent-a', expiredTok, ['read'], -3600000);

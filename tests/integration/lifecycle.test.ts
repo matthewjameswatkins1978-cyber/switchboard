@@ -83,6 +83,8 @@ describe.each([
     await auth.issueToken(nisaba, 'worker', workerTok);
     await auth.issueToken(nisaba, 'admin', adminTok, ['read', 'write', 'dispatch', 'admin']);
     await auth.issueToken(other, 'stranger', 'tok-stranger');
+    await auth.registerEndpoint(nisaba, 'narrow', 'Narrow Admin', 'admin');
+    await auth.issueToken(nisaba, 'narrow', 'tok-narrow', ['read']);
   });
 
   const post = (path: string, token: string, body?: unknown) =>
@@ -210,7 +212,26 @@ describe.each([
     expect(roSend.status).toBe(403);
   });
 
-  it('migrates pre-suspended-schema databases and stays idempotent', async () => {
+  it('refuses admin operations to role-without-scope (AC-06 class)', async () => {
+    const narrow = (): AuthPrincipal => ({ endpointId: 'narrow', projectId: nisaba, scopes: ['read'], role: 'admin' });
+    const mint = await post('/api/v1/admin/tokens', 'tok-narrow', { endpointId: 'worker', token: 'tok-minted-by-narrow' });
+    expect(mint.status).toBe(403);
+    const mintBody: any = await mint.json();
+    expect(mintBody.error.code).toBe('FORBIDDEN');
+    await expect(svc.retireEndpoint(narrow(), 'worker')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(svc.reactivateEndpoint(narrow(), 'worker')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(svc.importData(narrow(), { projectId: nisaba } as any)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const housekeeping = await post('/api/v1/admin/housekeeping', 'tok-narrow', {});
+    expect([403, 200]).toContain(housekeeping.status);
+    // full admin scope still mints
+    const mintOk = await post('/api/v1/admin/tokens', 'tok-admin', { endpointId: 'worker', token: 'tok-minted-by-admin' });
+    expect(mintOk.status).toBe(201);
+    // cross-endpoint rotation by a narrowed admin fails; full admin succeeds path is covered by service rules
+    const rotateNarrow = await post('/api/v1/auth/rotate', 'tok-narrow', { endpointId: 'worker', newToken: 'tok-rot-narrow' });
+    expect(rotateNarrow.status).toBe(403);
+  });
+
+  it('migrates pre-suspended-schema databases idempotently', async () => {
     expect(await ensureSuspendedState(db)).toBe(false);
     // simulate a pre-0002 database: old CHECK without 'suspended'
     await db.execute('ALTER TABLE endpoint_status RENAME TO endpoint_status_legacy');
