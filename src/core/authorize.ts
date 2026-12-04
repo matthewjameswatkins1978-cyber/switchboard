@@ -63,12 +63,13 @@ export const OP_SCOPES: Record<string, Scope> = {
   housekeeping: 'admin',
   rotateToken: 'admin',
   registerEndpoint: 'admin',
+  // Reserved declaration, not an enforced gate: revokeToken takes no
+  // principal and has no transport exposure (no route or MCP tool calls
+  // it), so there is no call site to gate. Any future exposure MUST call
+  // requireOp(principal, 'revokeToken'); the table alone cannot enforce
+  // call sites, only declare the intended scope.
+  revokeToken: 'admin',
 };
-// NOTE (contract seq 8, reviewer self-correction §8.1): revokeToken is
-// deliberately absent. It takes no principal and has no route, MCP tool,
-// or caller in src/ (revocation runs inside retirement after requireAdmin
-// + requireOp). Declaring it would be theater; the AC-14 guard fails if it
-// ever becomes reachable without a declaration.
 
 /** Role to default-scope mapping for newly issued credentials. */
 export function defaultScopesForRole(role: AuthPrincipal['role']): Scope[] {
