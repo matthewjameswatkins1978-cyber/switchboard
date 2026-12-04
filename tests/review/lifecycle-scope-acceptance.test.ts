@@ -413,12 +413,25 @@ describe.each([
 
     // Credential operations are authority-bearing: they must go through the same
     // declaration table rather than ad-hoc role checks in the HTTP layer.
-    const credentialOps = ['issueToken', 'rotateToken', 'revokeToken'];
+    // `revokeToken` is deliberately absent from this list: at this revision it has no route, no
+    // MCP tool and no internal caller (src/auth/auth-service.ts:275, zero call sites), so nothing
+    // is reachable through it. The guard below fails if it ever becomes reachable undeclared.
+    const credentialOps = ['issueToken', 'rotateToken', 'registerEndpoint', 'housekeeping'];
     const undeclaredCredentials = credentialOps.filter((op) => !declared.includes(op));
     expect(
       undeclaredCredentials,
-      'credential operations must declare a required scope in the single authorizer'
+      'reachable credential operations must declare a required scope in the single authorizer'
     ).toEqual([]);
+
+    const revokeRoutes = (app.routes ?? []).filter((route: { path: string }) =>
+      /revoke/i.test(route.path)
+    );
+    if (revokeRoutes.length > 0) {
+      expect(
+        declared,
+        'revocation became reachable, so it must declare a scope like every other operation'
+      ).toContain('revokeToken');
+    }
 
     // Contract: `dispatch` is reserved and deliberately not wired in this slice.
     const dispatchOps = declared.filter((op) => OP_SCOPES[op] === 'dispatch');
@@ -582,5 +595,105 @@ describe.each([
     });
     expect(adminReactivate.status).toBe(200);
     expect((await call('/api/v1/inbox', { token: 'lc-agent-b-rw-token' })).status).toBe(200);
+  });
+
+  // --- Credential authority: narrowing, escalation, parity, lockout ---------
+
+  it('AC-22: self-service rotation may narrow but never escalate', async () => {
+    const narrowed = await call('/api/v1/auth/rotate', {
+      method: 'POST',
+      token: 'lc-agent-b-rw-token',
+      body: { newToken: 'lc-agent-b-narrowed', oldToken: 'lc-agent-b-rw-token', scopes: ['read'] },
+    });
+    expect(narrowed.status, 'narrowing must be allowed').toBe(200);
+
+    const escalate = await call('/api/v1/auth/rotate', {
+      method: 'POST',
+      token: 'lc-agent-b-narrowed',
+      body: {
+        newToken: 'lc-agent-b-escalated',
+        oldToken: 'lc-agent-b-narrowed',
+        scopes: ['read', 'write'],
+      },
+    });
+    expect(escalate.status, 'escalation through rotation must be refused').toBe(403);
+    expect((await escalate.json()).error.message).toMatch(/escalate|scope/i);
+
+    expect(
+      (await call('/api/v1/messages', { method: 'POST', token: 'lc-agent-b-narrowed', body: message() }))
+        .status,
+      'the narrowed credential must really be read-only'
+    ).toBe(403);
+  });
+
+  it('AC-23: cross-endpoint rotation needs the admin role and the admin scope', async () => {
+    const roleOnly = await call('/api/v1/auth/rotate', {
+      method: 'POST',
+      token: tokenAdminReadOnly,
+      body: { endpointId: 'agent-a', newToken: 'lc-hijack-attempt', scopes: ['read', 'write'] },
+    });
+    expect(roleOnly.status, 'an admin role without the admin scope must not rotate others').toBe(403);
+
+    const withScope = await call('/api/v1/auth/rotate', {
+      method: 'POST',
+      token: tokenAdmin,
+      body: { endpointId: 'agent-a', newToken: 'lc-a-rotated-by-admin' },
+    });
+    expect(withScope.status, 'admin role + admin scope may rotate another endpoint').toBe(200);
+
+    expect(
+      (await call('/api/v1/inbox', { token: 'lc-a-rotated-by-admin' })).status,
+      'the administratively rotated credential must be usable'
+    ).toBe(200);
+  });
+
+  it('AC-24: MCP rotate_credential is self-only and cannot widen scopes', async () => {
+    const res = await mcpCall(tokenReader, 'rotate_credential', {
+      new_token: 'lc-obs-rotated',
+      old_token: tokenReader,
+    });
+    expect(res.isError, res.text).toBe(false);
+    expect(JSON.parse(res.text).endpointId, 'MCP rotation is bound to the calling endpoint').toBe(
+      'agent-obs'
+    );
+
+    const stillReadOnly = await call('/api/v1/messages', {
+      method: 'POST',
+      token: 'lc-obs-rotated',
+      body: message(),
+    });
+    expect(stillReadOnly.status, 'MCP rotation must not confer write').toBe(403);
+    expect((await call('/api/v1/inbox', { token: 'lc-obs-rotated' })).status).toBe(200);
+  });
+
+  it('AC-25: a pre-existing admin credential without the admin scope is refused issuance', async () => {
+    const res = await call('/api/v1/admin/tokens', {
+      method: 'POST',
+      token: tokenAdminReadOnly,
+      body: { endpointId: 'agent-b', token: 'lc-minted-by-narrow-admin' },
+    });
+    expect(res.status, 'no admin scope means no credential issuance').toBe(403);
+    expect((await res.json()).error.code).toBe('FORBIDDEN');
+
+    expect(
+      (await call('/api/v1/inbox', { token: tokenAdminReadOnly })).status,
+      'its ordinary read access must still work — this is a narrowing, not a lockout of the role'
+    ).toBe(200);
+  });
+
+  it('AC-26: registration requires the admin authority, not merely an admin role', async () => {
+    const roleOnly = await call('/api/v1/admin/endpoints', {
+      method: 'POST',
+      token: tokenAdminReadOnly,
+      body: { id: 'agent-sneaky', name: 'Sneaky', role: 'agent' },
+    });
+    expect(roleOnly.status, 'role-only admin must not register endpoints').toBe(403);
+
+    const withScope = await call('/api/v1/admin/endpoints', {
+      method: 'POST',
+      token: tokenAdmin,
+      body: { id: 'agent-legit', name: 'Legit', role: 'observer' },
+    });
+    expect(withScope.status, 'admin role + admin scope may register').toBe(201);
   });
 });

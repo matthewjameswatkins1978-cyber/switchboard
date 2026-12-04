@@ -183,3 +183,43 @@ On base `a9fb6d4`, 9 of these acceptance tests were red (§5). On `0080201`, 21 
   security claim is made about a live deployment.
 - `dispatch` remains declared but unwired, as contracted; the guard fails if it is ever silently
   wired to an operation.
+
+## 8. Re-verification at 166b7da (F8/F9 remediated)
+
+Target: `feat/swb-lifecycle-001` @ `166b7daffe3d199ea9dae6f20ff32194a014decb`. Same read-only probe
+method, same suite, unchanged assertions except where noted below.
+
+| Command | Result |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run tests/review/lifecycle-scope-acceptance.test.ts` | **56 passed** (28 ACs × 2 profiles) |
+| `npx vitest run` (whole repository) | **185 passed**, 27 files |
+
+The lead's 129/129 reproduces exactly: 185 − 56 of mine = 129, with no failure anywhere.
+
+- **F8 closed.** `POST /api/v1/admin/tokens` now calls `requireAdmin` **and** `requireOp` with
+  `issueToken`; `OP_SCOPES` declares `issueToken`, `rotateToken`, `registerEndpoint` and
+  `housekeeping` as `admin`. AC-06 green: an admin-role credential limited to `['read']` is refused
+  (403). AC-25 records the consequence deliberately: such a credential still reads normally, but
+  cannot issue, so the role survives while its administrative power does not. Any credential minted
+  before this change without the `admin` scope must therefore be reissued; that is a deployment
+  step, not a code defect, and it is stated here rather than discovered in production.
+- **F9 closed.** `requireAdmin` now checks role **and** the `admin` scope.
+- **AC-22 green:** self-service rotation narrows successfully and refuses escalation (403), and the
+  narrowed credential really is read-only afterwards.
+- **AC-23 green:** cross-endpoint rotation with the admin *role only* is refused (403); with role +
+  scope it succeeds and the rotated credential works.
+- **AC-24 green:** MCP `rotate_credential` is bound to the calling endpoint (`agent-obs` in the
+  probe) and confers no write.
+- **AC-26 green:** endpoint registration needs the admin authority, not merely an admin role.
+
+### 8.1 Reviewer self-correction on AC-14
+
+The first AC-14 draft demanded that `revokeToken` appear in `OP_SCOPES`. It does not, and it should
+not at this revision: `src/auth/auth-service.ts:275` has **no route, no MCP tool and no caller in
+`src/`** — revocation is performed internally by retirement after `requireAdmin` + `requireOp` have
+already run. The assertion was over-reach, not a product gap, and it was corrected to name only the
+four reachable credential operations. The guard now also fails if revocation ever becomes reachable
+without a declaration, so the correction does not weaken it.
+
+Corrected before reporting it as a finding, and recorded here rather than silently dropped.
