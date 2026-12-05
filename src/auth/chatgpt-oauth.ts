@@ -2,6 +2,8 @@ import { timingSafeEqual } from 'node:crypto';
 import type { DurableObjectNamespace, Request as WorkerRequest } from '@cloudflare/workers-types';
 import type { OAuthProvider, OAuthProviderOptions } from '@cloudflare/workers-oauth-provider';
 import { sha256 } from './auth-service.js';
+import { retireArbitraryExpiry } from './oauth-records.js';
+import type { OAuthRecordStore } from './oauth-records.js';
 import type { AuthPrincipal } from '../core/types.js';
 
 const endpointId = 'lucy-chat';
@@ -75,6 +77,16 @@ export async function routeChatGptOAuth(
   const hasApproval = (props: Approval | undefined) =>
     props?.ownerHash === ownerHash && props.projectId === projectId && allowsRedirect(props.redirectUri ?? '');
 
+  // Grants and client registrations written before this deployment carry a
+  // deadline stamp that the provider still honours, so retire it first.
+  try {
+    await retireArbitraryExpiry(env.OAUTH_KV as OAuthRecordStore);
+  } catch (error) {
+    console.warn(JSON.stringify({
+      event: 'switchboard.oauth.expiry_retirement_failed', message: String(error),
+    }));
+  }
+
   const options: OAuthProviderOptions<ChatGptOAuthEnv> = {
     apiRoute: routes.mcp,
     resourceMetadata: { resource },
@@ -95,12 +107,13 @@ export async function routeChatGptOAuth(
     // Access tokens are short-lived session tokens that the MCP client refreshes
     // transparently; they are not a reason to re-authorize a durable identity.
     accessTokenTTL: 3600,
-    // A refreshed workshop identity must not lapse on a calendar. A grant keeps a
-    // 30-day approval lifetime, and every refresh pushes its expiry 30 days out,
-    // so authorization expires only after 30 days of abandonment, never while the
-    // identity is still in use. Revocation (suspend/retire) is the real control.
-    refreshTokenTTL: 2592000,
-    refreshTokenIdleTTL: 2592000,
+    // Authorization is valid until it is explicitly revoked. Explicit undefined is
+    // the provider's documented "never expires" value for both lifetimes; omitting
+    // the keys would instead restore its 30-day grant and 90-day registration
+    // defaults. Nothing about a grant or the client registration that holds it
+    // depends on elapsed time, so idleness cannot end a workshop identity.
+    refreshTokenTTL: undefined,
+    clientRegistrationTTL: undefined,
     clientRegistrationCallback({ clientMetadata }) {
       const uris = clientMetadata.redirect_uris;
       if (!Array.isArray(uris) || !uris.length || !uris.every(allowsRedirect)) {

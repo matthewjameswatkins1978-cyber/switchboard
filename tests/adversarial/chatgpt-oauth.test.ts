@@ -91,7 +91,11 @@ it('qualifies OAuth discovery, approval, isolation, messaging and revocation in 
   expect((await register('https://other.example/callback')).status).toBe(400);
   const registration = await register(redirect);
   expect(registration.status).toBe(201);
-  const { client_id } = await registration.json();
+  const { client_id, client_secret, client_secret_expires_at } = await registration.json();
+  // An unauthenticated registration has no secret, so it has no secret deadline
+  // to report either; the stored client record is checked for a deadline below.
+  expect(client_secret).toBeUndefined();
+  expect(client_secret_expires_at).toBeUndefined();
   const verifier = randomBytes(48).toString('base64url');
   const authorize = (override: Record<string, string> = {}) => request(path(issuer.authorization_endpoint) + '?' +
     new URLSearchParams({
@@ -209,16 +213,13 @@ it('qualifies OAuth discovery, approval, isolation, messaging and revocation in 
   expect(firstRefresh.status).toBe(200);
   const firstReplacement = await firstRefresh.json();
   const currentGrant = (await kv.get(grantKey))!;
-  // A durable workshop identity must not lapse on a calendar: each refresh moves
-  // the grant expiry a full idle window forward instead of a fixed deadline.
-  // The grant record keeps `expiresAt` in Unix seconds.
-  const grantExpiry = (raw: string) => (JSON.parse(raw) as { expiresAt: number }).expiresAt;
-  const grantExpiryBefore = grantExpiry(staleGrant);
-  const grantExpiryAfter = grantExpiry(currentGrant);
-  expect(grantExpiryAfter).toBeGreaterThanOrEqual(grantExpiryBefore);
-  // Idle-bounded, not calendar-bounded: after a refresh the grant must still be
-  // roughly a full idle window away, which a fixed 7-day absolute deadline fails.
-  expect(grantExpiryAfter - Math.floor(Date.now() / 1000)).toBeGreaterThan(29 * 24 * 60 * 60);
+  // Authorization lasts until it is explicitly revoked: the grant and the client
+  // registration that holds it carry no deadline, and neither KV entry carries an
+  // expiration for the runtime to act on.
+  expect(currentGrant).not.toContain('"expiresAt"');
+  expect(await kv.get('client:' + client_id)).not.toContain('"registrationExpiresAt"');
+  expect((await kv.list({ prefix: grantKey })).keys[0]?.expiration).toBeUndefined();
+  expect((await kv.list({ prefix: 'client:' + client_id })).keys[0]?.expiration).toBeUndefined();
   // Simulate an edge reading the grant snapshot from before the rotation.
   await kv.put(grantKey, staleGrant);
   const staleRead = await refresh({ refresh_token: firstReplacement.refresh_token });
@@ -286,6 +287,14 @@ it('qualifies OAuth discovery, approval, isolation, messaging and revocation in 
   const refreshedClient = await connect(resource, latest.access_token);
   await refreshedClient.close();
   const migratedKv = await runtime.getKVNamespace('OAUTH_KV');
+  // More than 90 idle days leaves only the grant behind: the one-hour access
+  // token is long gone and no deadline remains to cross, so renewal still works.
+  const currentAccessKey = ['token', userId, grantId, digest(latest.access_token).digest('hex')].join(':');
+  await migratedKv.delete(currentAccessKey);
+  const afterIdle = await renew(latest.refresh_token);
+  expect(afterIdle.status).toBe(200);
+  latest = await afterIdle.json();
+  expect(await migratedKv.get(grantKey)).not.toContain('"expiresAt"');
   await migratedKv.put(key, JSON.stringify({ ...active, expiresAt: 1 }));
   expect((await verifyToken()).status).toBe(401);
   await migratedKv.put(key, JSON.stringify(active));

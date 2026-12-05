@@ -9,7 +9,7 @@ import { runHousekeeping } from '../operations/housekeeping.js';
 import { routeChatGptOAuth, type ChatGptOAuthEnv } from '../auth/chatgpt-oauth.js';
 import { serveWebMcp } from '../mcp/mcp-web-handler.js';
 import type { DurableObjectState, KVNamespace } from '@cloudflare/workers-types';
-import { OAuthRecords } from '../auth/oauth-records.js';
+import { OAuthRecords, retireArbitraryExpiry } from '../auth/oauth-records.js';
 import { rotateOAuthToken } from '../auth/oauth-refresh.js';
 
 export interface Env extends ChatGptOAuthEnv {
@@ -65,6 +65,15 @@ export class ChatGptOAuthState {
 
   private async handle(request: Request): Promise<Response> {
     const records = new OAuthRecords(this.state.storage, this.env.OAUTH_KV as KVNamespace);
+    // Serializing here means retiring an earlier version's deadline stamps cannot
+    // race an issue, a refresh or a revocation.
+    try {
+      await retireArbitraryExpiry(records);
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'switchboard.oauth.expiry_retirement_failed', message: String(error),
+      }));
+    }
     const db = new D1Adapter(this.env.DB);
     const service = new SwitchboardService(db);
     const context = { waitUntil: this.state.waitUntil.bind(this.state), passThroughOnException() {} };

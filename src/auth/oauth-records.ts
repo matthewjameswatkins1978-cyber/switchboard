@@ -112,3 +112,55 @@ export class OAuthRecords {
     });
   }
 }
+
+/** The subset of KV semantics the OAuth provider needs from a record store. */
+export interface OAuthRecordStore {
+  get(name: string, options?: 'text' | 'json' | { type?: 'text' | 'json' }): Promise<unknown>;
+  put(name: string, value: string, options?: { expiration?: number; expirationTtl?: number; metadata?: unknown }): Promise<void>;
+  list(options?: { prefix?: string; cursor?: string; limit?: number }): Promise<{
+    keys: { name: string; expiration?: number; metadata?: unknown }[];
+    list_complete: boolean;
+    cursor?: string;
+  }>;
+}
+
+// Authorization is valid until it is explicitly revoked, so a record written by a
+// version that imposed a deadline has to lose that deadline when this version takes
+// over. A live grant or client registration is rewritten without the stamp and
+// without its KV expiration; a record whose deadline has already passed is left to
+// expire, so an expired or revoked grant cannot be resurrected. Idempotent: the
+// marker makes every later run one read.
+const permanentMarker = 'config:authorization-never-expires';
+const deadlineFields: [prefix: string, field: string][] = [
+  ['grant:', 'expiresAt'],
+  ['client:', 'registrationExpiresAt'],
+];
+
+export async function retireArbitraryExpiry(store: OAuthRecordStore): Promise<boolean> {
+  if (await store.get(permanentMarker) !== null) return false;
+  const now = nowSeconds();
+  for (const [prefix, field] of deadlineFields) {
+    let cursor: string | undefined;
+    do {
+      const page = await store.list({ prefix, cursor, limit: 200 });
+      for (const key of page.keys) {
+        const raw = await store.get(key.name);
+        if (typeof raw !== 'string') continue;
+        let record: Record<string, unknown>;
+        try {
+          record = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        const deadline = record[field];
+        if (typeof deadline === 'number' && deadline <= now) continue;
+        delete record[field];
+        await store.put(key.name, JSON.stringify(record),
+          key.metadata === undefined ? undefined : { metadata: key.metadata });
+      }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+  }
+  await store.put(permanentMarker, '1');
+  return true;
+}

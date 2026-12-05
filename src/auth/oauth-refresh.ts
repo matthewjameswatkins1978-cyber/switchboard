@@ -79,7 +79,9 @@ export async function rotateOAuthToken(
   const retryKey = 'retry:' + digest;
   const retry = await records.get(retryKey, 'json') as RetryRecord | null;
   const grant = await records.get(grantKey, 'json') as Grant | null;
-  if (retry && retry.expiresAt > clock() && grant && (grant.expiresAt ?? 0) > clock()) {
+  // A grant that carries no deadline stays live however long it has been idle.
+  const grantLive = grant !== null && (grant.expiresAt === undefined || grant.expiresAt > clock());
+  if (retry && retry.expiresAt > clock() && grantLive) {
     const plaintext = await crypto.subtle.decrypt({
       name: 'AES-GCM', iv: Buffer.from(retry.iv, 'base64url'), additionalData: encoder.encode(digest),
     }, await encryptionKey(incoming), Buffer.from(retry.body, 'base64url'));
