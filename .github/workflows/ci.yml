@@ -1,0 +1,69 @@
+name: ci
+
+# Minimal hosted verification for the Switchboard repository.
+# Runs only on pull requests and on explicit dispatch: no push-triggered runs, so ordinary
+# development stays local and this cannot quietly become a per-commit spending habit.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      # node:sqlite is used by the test suite, so Node 24 is required rather than merely preferred.
+      - name: Node version
+        run: node --version
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+  real-runtime:
+    name: real workerd + D1 (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      # Runs the Worker on workerd against a real local D1 instead of the
+      # in-memory D1-shaped double, and records whether the Worker path applies
+      # the lifecycle migration itself (it does not).
+      - name: Real runtime lifecycle verification
+        run: npx vitest run tests/review/lifecycle-real-worker.test.ts
+        env:
+          SWB_REAL_WORKER: '1'

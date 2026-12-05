@@ -161,7 +161,26 @@ Switchboard is fully compatible with Cloudflare Workers and D1:
    npx wrangler d1 create switchboard-db
    ```
 2. Update database ID in `wrangler.toml`.
-3. Deploy:
+3. Apply the schema migrations **before** the deploy. `wrangler deploy` does not
+   apply them and the Worker never runs them at request time, so a Worker
+   deployed onto an unmigrated database fails at the point of use (for example
+   `suspend_endpoint` returns `500 INTERNAL_ERROR`). Apply every file under
+   `src/db/migrations/` in numeric order:
+   ```bash
+   npx wrangler d1 execute switchboard-db --remote --file=src/db/migrations/0002_work_records.sql
+   npx wrangler d1 execute switchboard-db --remote --file=src/db/migrations/0003_work_event_receipts.sql
+   npx wrangler d1 execute switchboard-db --remote --file=src/db/migrations/0004_work_episodes.sql
+   npx wrangler d1 execute switchboard-db --remote --file=src/db/migrations/0005_suspended_state.sql
+   ```
+   `0001_initial_schema.sql` is the baseline for a fresh database; skip it on an
+   existing board. The additive migrations are safe to re-run, and
+   `0005_suspended_state.sql` (widen `endpoint_status.state` with `suspended`)
+   discards its own staging table first. Do not use
+   `wrangler d1 migrations apply` on a board whose schema was created by hand:
+   Wrangler tracks its own history and would replay `0001`. The Node/SQLite
+   profile needs no operator step — `initializeSchema` applies the same change
+   idempotently.
+4. Deploy:
    ```bash
    npx wrangler deploy
    ```

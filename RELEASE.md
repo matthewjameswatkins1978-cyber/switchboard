@@ -2,6 +2,19 @@
 
 Use `npm ci` and `npm run build` from the reviewed commit. Use Switchboard for routine coordination and retain the legacy Work Board history for emergency reference. Leave Oracle telemetry disabled.
 
+## Schema migrations (required, operator step)
+
+This candidate is not deployable on its own. The Worker never applies schema
+migrations and `wrangler deploy` does not either, so the additive migrations
+`0002`-`0005` must be applied to the target D1 database with or before the
+deploy (see [the deployment recipe](OPERATIONS.md#cloudflare-workers--d1-deployment)).
+On an existing board, skipping that step does not fail the deploy: it fails at
+the point of use, and `suspend_endpoint`/`reactivate_endpoint` return
+`500 INTERNAL_ERROR` with a D1 `CHECK constraint failed` message. A rollback to
+older code against migrated data is data-compatible but **not**
+authority-compatible: reactivate or retire suspended identities before rolling
+back, because older code does not read the suspended state.
+
 | Client | Installation and verification |
 | --- | --- |
 | ChatGPT and Work | Follow [the OAuth setup](SWB-006-CHATGPT.md). Connect using the approved endpoint and correlate a native inbox invocation with a sanitized Worker receipt in each host. |
