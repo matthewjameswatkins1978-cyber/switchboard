@@ -2,8 +2,6 @@ import { timingSafeEqual } from 'node:crypto';
 import type { DurableObjectNamespace, Request as WorkerRequest } from '@cloudflare/workers-types';
 import type { OAuthProvider, OAuthProviderOptions } from '@cloudflare/workers-oauth-provider';
 import { sha256 } from './auth-service.js';
-import { retireArbitraryExpiry } from './oauth-records.js';
-import type { OAuthRecordStore } from './oauth-records.js';
 import type { AuthPrincipal } from '../core/types.js';
 
 const endpointId = 'lucy-chat';
@@ -64,8 +62,10 @@ export async function routeChatGptOAuth(
     if (!success) return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
   }
 
-  if (!routedThroughState && env.CHATGPT_OAUTH_STATE) {
+  if (!routedThroughState) {
     const state = env.CHATGPT_OAUTH_STATE;
+    // A missing binding must never re-enable the pre-cutover KV writer.
+    if (!state) return new Response(null, { status: 503, headers: { 'Cache-Control': 'no-store' } });
     return state.get(state.idFromName('chatgpt-oauth')).fetch(request as unknown as WorkerRequest) as unknown as Promise<Response>;
   }
 
@@ -76,16 +76,6 @@ export async function routeChatGptOAuth(
   type Approval = { ownerHash: string; projectId: string; redirectUri: string };
   const hasApproval = (props: Approval | undefined) =>
     props?.ownerHash === ownerHash && props.projectId === projectId && allowsRedirect(props.redirectUri ?? '');
-
-  // Grants and client registrations written before this deployment carry a
-  // deadline stamp that the provider still honours, so retire it first.
-  try {
-    await retireArbitraryExpiry(env.OAUTH_KV as OAuthRecordStore);
-  } catch (error) {
-    console.warn(JSON.stringify({
-      event: 'switchboard.oauth.expiry_retirement_failed', message: String(error),
-    }));
-  }
 
   const options: OAuthProviderOptions<ChatGptOAuthEnv> = {
     apiRoute: routes.mcp,
