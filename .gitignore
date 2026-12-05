@@ -15,6 +15,7 @@ backups/
 .test-backups*/
 .switchboard/
 .tmp-*/
+.pi/
 *.local.json
 credentials*.json
 state*.json
