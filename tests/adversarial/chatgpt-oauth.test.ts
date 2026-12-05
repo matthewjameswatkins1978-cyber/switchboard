@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -17,7 +16,11 @@ const redirect = 'https://client.example/callback';
 const owner = randomBytes(32).toString('hex');
 const bearer = randomBytes(32).toString('hex');
 const digest = (s: string) => createHash('sha256').update(s);
-const temporary = mkdtempSync(join(tmpdir(), 'switchboard-oauth-'));
+// workerd confines module paths to the working directory: a bundle unpacked
+// under the OS temp directory resolves as `../..` and aborts the runtime with
+// ERR_RUNTIME_FAILURE on Linux only (Windows crosses drives and stays absolute).
+// Keep the wrangler --outdir inside the checkout so the relative path is safe.
+const temporary = mkdtempSync(join(process.cwd(), '.tmp-oauth-'));
 let runtime: Miniflare;
 const serverLogs: string[] = [];
 const request = (path: string, init?: RequestInit) => runtime.dispatchFetch(origin + path, init);
@@ -206,6 +209,16 @@ it('qualifies OAuth discovery, approval, isolation, messaging and revocation in 
   expect(firstRefresh.status).toBe(200);
   const firstReplacement = await firstRefresh.json();
   const currentGrant = (await kv.get(grantKey))!;
+  // A durable workshop identity must not lapse on a calendar: each refresh moves
+  // the grant expiry a full idle window forward instead of a fixed deadline.
+  // The grant record keeps `expiresAt` in Unix seconds.
+  const grantExpiry = (raw: string) => (JSON.parse(raw) as { expiresAt: number }).expiresAt;
+  const grantExpiryBefore = grantExpiry(staleGrant);
+  const grantExpiryAfter = grantExpiry(currentGrant);
+  expect(grantExpiryAfter).toBeGreaterThanOrEqual(grantExpiryBefore);
+  // Idle-bounded, not calendar-bounded: after a refresh the grant must still be
+  // roughly a full idle window away, which a fixed 7-day absolute deadline fails.
+  expect(grantExpiryAfter - Math.floor(Date.now() / 1000)).toBeGreaterThan(29 * 24 * 60 * 60);
   // Simulate an edge reading the grant snapshot from before the rotation.
   await kv.put(grantKey, staleGrant);
   const staleRead = await refresh({ refresh_token: firstReplacement.refresh_token });

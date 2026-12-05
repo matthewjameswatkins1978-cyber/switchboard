@@ -71,9 +71,14 @@ RFC 7009 revocation is available at the advertised token URL. Allow for Workers
 KV propagation on edge revocation.
 
 The OAuth token grants the normal agent's messaging access in that project.
-New access tokens expire after one hour and refresh grants after seven days.
-OAuth grants cannot mint static bearer credentials. Existing bearer clients
-continue to use `/mcp`.
+Access tokens last one hour and are refreshed transparently. Refresh grants are
+idle-bounded, not calendar-bounded: a grant is approved for 30 days and every
+refresh pushes that expiry 30 days out, so a workshop identity that is still in
+use never lapses while one abandoned for 30 days needs approval again. Removal
+of the identity (`suspend_endpoint`, `retire_endpoint`) or RFC 7009 revocation
+is the real control, and no arbitrary absolute expiry is imposed on an active
+identity. OAuth grants cannot mint static bearer credentials. Existing bearer
+clients continue to use `/mcp`.
 
 ## Acceptance
 
@@ -103,7 +108,8 @@ fallback ends 91 days after the actor is initialized.
 Token requests are serialized. An exact refresh retry within two minutes
 receives the same successor while its grant and access token are current
 and active. The stored response is encrypted using a key derived from the
-presented refresh credential. The window does not extend either lifetime.
+presented refresh credential. The retry window itself does not extend either
+lifetime; only the normal idle renewal on a successful refresh does.
 The provider validates the client, resource, scope and approval on the
 initial exchange. Prior credentials outside the retry window are rejected.
 

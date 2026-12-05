@@ -92,8 +92,15 @@ export async function routeChatGptOAuth(
     authorizeEndpoint: routes.authorize,
     tokenEndpoint: routes.token,
     clientRegistrationEndpoint: routes.register,
+    // Access tokens are short-lived session tokens that the MCP client refreshes
+    // transparently; they are not a reason to re-authorize a durable identity.
     accessTokenTTL: 3600,
-    refreshTokenTTL: 604800,
+    // A refreshed workshop identity must not lapse on a calendar. A grant keeps a
+    // 30-day approval lifetime, and every refresh pushes its expiry 30 days out,
+    // so authorization expires only after 30 days of abandonment, never while the
+    // identity is still in use. Revocation (suspend/retire) is the real control.
+    refreshTokenTTL: 2592000,
+    refreshTokenIdleTTL: 2592000,
     clientRegistrationCallback({ clientMetadata }) {
       const uris = clientMetadata.redirect_uris;
       if (!Array.isArray(uris) || !uris.length || !uris.every(allowsRedirect)) {
