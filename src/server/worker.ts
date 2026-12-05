@@ -91,12 +91,14 @@ export class ChatGptOAuthState {
     const records = new OAuthRecords(this.state.storage, this.env.OAUTH_KV as KVNamespace);
     // Serializing here means retiring an earlier version's deadline stamps cannot
     // race an issue, a refresh or a revocation.
+    if (this.env.CHATGPT_OAUTH_DISABLED === '1') {
+      return new Response(null, { status: 503, headers: { 'Retry-After': '30', 'Cache-Control': 'no-store' } });
+    }
     try {
       await retireArbitraryExpiry(records);
-    } catch (error) {
-      console.warn(JSON.stringify({
-        event: 'switchboard.oauth.expiry_retirement_failed', message: String(error),
-      }));
+    } catch {
+      console.warn(JSON.stringify({ event: 'switchboard.oauth.expiry_retirement_failed' }));
+      return new Response(null, { status: 503, headers: { 'Cache-Control': 'no-store' } });
     }
     const db = new D1Adapter(this.env.DB);
     const service = new SwitchboardService(db);

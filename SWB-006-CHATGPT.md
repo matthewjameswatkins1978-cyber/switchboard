@@ -104,8 +104,10 @@ Native Chat and Work acceptance are separate from this test.
 
 The staging Worker uses a SQLite-backed Durable Object bound as
 `CHATGPT_OAUTH_STATE`. Keep `OAUTH_KV` bound as a read-only migration source.
-Durable revocation records fence reads of old grants and tokens. Legacy
-fallback ends 91 days after the actor is initialized.
+Durable revocation records fence reads of old grants and tokens. The actor
+imports valid legacy grants and client registrations, including entries that
+already have no expiration. Legacy fallback ends 91 days after initialization.
+A missing state binding returns HTTP 503 for OAuth and never enables KV writes.
 
 Token requests are serialized. An exact refresh retry within two minutes
 receives the same successor while its grant and access token are current
@@ -130,8 +132,10 @@ new_sqlite_classes = ["ChatGptOAuthState"]
 For an initial migration from KV, set `CHATGPT_OAUTH_DISABLED=1` for the initial `wrangler deploy`. That version fences the old KV writer while keeping
 static bearer routes available. After the KV propagation window, upload
 and promote the same commit at 100% with `CHATGPT_OAUTH_DISABLED=0`.
-Roll back to the paused version if needed. Returning to a pre-migration
-KV writer can revive stale state, including grants revoked after cutover.
+Roll back only to the paused version of the same code with the same
+Durable Object binding and migration tag. Keep static bearer routes serving
+while OAuth is paused. Confirm the binding and test a revoked grant before
+unpausing OAuth. Never redeploy a version that writes directly to the legacy KV.
 
 Token diagnostics emit provider classifications and fixed policy booleans
 to the console. Correlate fresh Chat and Work receipt IDs to Worker events

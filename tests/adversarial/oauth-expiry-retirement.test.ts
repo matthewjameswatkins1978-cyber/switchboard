@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -16,11 +16,12 @@ let runtime: Miniflare;
 
 const runtimeOptions = () => convertV4MiniflareOptions({
   modules: true,
-  scriptPath: join(temporary, 'worker.js'),
+  scriptPath: join(temporary, 'entry.js'),
   compatibilityDate: '2024-11-01',
   compatibilityFlags: ['nodejs_compat'],
   d1Databases: ['DB'],
   kvNamespaces: ['OAUTH_KV'],
+  durableObjects: { CHATGPT_OAUTH_STATE: { className: 'ChatGptOAuthState', useSQLite: true } },
   ratelimits: { CHATGPT_OAUTH_LIMIT: { namespace_id: '106', simple: { limit: 60, period: 60 } } },
   resourcePersistencePath: join(temporary, 'persist'),
   bindings: {
@@ -33,7 +34,26 @@ const runtimeOptions = () => convertV4MiniflareOptions({
 });
 
 beforeAll(() => {
-  execFileSync(process.execPath, ['node_modules/wrangler/bin/wrangler.js', 'deploy', '--dry-run',
+  const entry = join(temporary, 'entry.ts');
+  writeFileSync(entry, `
+    import worker, { ChatGptOAuthState as Actor } from '../src/server/worker.ts';
+    export default worker;
+    export class ChatGptOAuthState extends Actor {
+      constructor(state, env) {
+        super(state, env);
+        this.fixtureStorage = state.storage;
+      }
+      fetch(request) {
+        if (new URL(request.url).pathname === '/fixture-records') {
+          return Response.json(this.fixtureStorage.sql.exec(
+            'SELECT name, value, expiration FROM oauth_record ORDER BY name'
+          ).toArray());
+        }
+        return super.fetch(request);
+      }
+    }
+  `);
+  execFileSync(process.execPath, ['node_modules/wrangler/bin/wrangler.js', 'deploy', entry, '--dry-run',
     '--outdir', temporary], { stdio: 'pipe' });
   runtime = new Miniflare(runtimeOptions());
 });
@@ -64,24 +84,25 @@ it('retires the deadline stamped into records written before this deployment', a
   await kv.put(grantKey, JSON.stringify(grant), { expiration: now + 30 * DAY });
   await kv.put(clientKey, JSON.stringify(client), { expiration: now + 90 * DAY });
   expect((await kv.list({ prefix: grantKey })).keys[0]?.expiration).toBe(now + 30 * DAY);
+  const unstampedClient = { ...client, clientId: 'unstamped', registrationExpiresAt: undefined };
+  await kv.put('client:unstamped', JSON.stringify(unstampedClient));
 
   const discovery = await runtime.dispatchFetch(origin + '/.well-known/oauth-authorization-server');
   expect(discovery.status).toBe(200);
 
-  const after = (await kv.get(grantKey, 'json')) as Record<string, unknown>;
-  expect(after).toEqual({
-    clientId: 'legacy-client', scope: ['switchboard'], refreshTokenId: 'legacy-refresh',
-    createdAt: now, userId: 'lucy-chat',
-  });
-  expect((await kv.list({ prefix: grantKey })).keys[0]?.expiration).toBeUndefined();
-  const clientAfter = (await kv.get(clientKey, 'json')) as Record<string, unknown>;
-  expect(clientAfter).toEqual({
-    clientId: 'legacy-client', redirectUris: [redirect], tokenEndpointAuthMethod: 'none',
-    createdAt: now, registrationDate: now,
-  });
-  expect((await kv.list({ prefix: clientKey })).keys[0]?.expiration).toBeUndefined();
+  const namespace = await runtime.getDurableObjectNamespace('CHATGPT_OAUTH_STATE');
+  const actor = namespace.get(namespace.idFromName('chatgpt-oauth'));
+  const stored = async () => (await actor.fetch('https://fixture.invalid/fixture-records')).json();
+  const { expiresAt, ...durableGrant } = grant;
+  const { registrationExpiresAt, ...durableClient } = client;
+  expect(await stored()).toEqual([
+    { name: clientKey, value: JSON.stringify(durableClient), expiration: null },
+    { name: 'client:unstamped', value: JSON.stringify(unstampedClient), expiration: null },
+    { name: grantKey, value: JSON.stringify(durableGrant), expiration: null },
+  ]);
+  expect(await kv.get(grantKey, 'text')).toBe(JSON.stringify(grant));
+  expect(await kv.get(clientKey, 'text')).toBe(JSON.stringify(client));
 
-  // Idempotent: a second authorization request writes nothing and changes nothing.
   expect((await runtime.dispatchFetch(origin + '/.well-known/oauth-authorization-server')).status).toBe(200);
-  expect(await kv.get(grantKey, 'text')).toBe(JSON.stringify(after));
+  expect(await stored()).toHaveLength(3);
 });
