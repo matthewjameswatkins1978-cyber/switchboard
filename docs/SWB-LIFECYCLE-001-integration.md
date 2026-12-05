@@ -57,3 +57,13 @@ operator flow for a new agent identity is:
 - No live Pip enrolment, no production permission changes (Lucy gate).
 - No new service or database; no changes in LK/SH repos or credentials.
 - `dispatch` scope is declared and reserved; no server op requires it yet.
+
+## Deployment prerequisite
+
+The suspended lifecycle state needs schema `0005_suspended_state.sql` (renumbered
+from `0002` when the work-record migrations took `0002`-`0004`). The Worker does
+not apply migrations, so an operator must run it against the target database
+before or with the deploy; otherwise `suspend` fails with a D1 CHECK constraint
+error. `src/db/schema.ts` `ensureSuspendedState` performs the same widening
+idempotently for the Node/SQLite profile. See `RELEASE.md` for the full
+migration and rollback note.
