@@ -679,8 +679,8 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
       INSERT OR IGNORE INTO projects (id, name, created_at) VALUES ('${projId}', 'Worker Live Project', ${now});
       INSERT OR REPLACE INTO endpoints (id, project_id, name, role, created_at) VALUES ('${epA}', '${projId}', 'Live A', 'agent', ${now});
       INSERT OR REPLACE INTO endpoints (id, project_id, name, role, created_at) VALUES ('${epB}', '${projId}', 'Live B', 'agent', ${now});
-      INSERT OR REPLACE INTO credentials (token_hash, endpoint_id, project_id, scopes, revoked, created_at) VALUES ('${hashA}', '${epA}', '${projId}', '["read","write"]', 0, ${now});
-      INSERT OR REPLACE INTO credentials (token_hash, endpoint_id, project_id, scopes, revoked, created_at) VALUES ('${hashB}', '${epB}', '${projId}', '["read","write"]', 0, ${now});
+      INSERT OR REPLACE INTO credentials (token_hash, endpoint_id, project_id, scopes, revoked, created_at) VALUES ('${hashA}', '${epA}', '${projId}', json_array('read','write'), 0, ${now});
+      INSERT OR REPLACE INTO credentials (token_hash, endpoint_id, project_id, scopes, revoked, created_at) VALUES ('${hashB}', '${epB}', '${projId}', json_array('read','write'), 0, ${now});
     `;
     execSync(
       `npx wrangler d1 execute switchboard-db --local --command="${seedSql.replace(/\n/g, ' ')}" --yes`,

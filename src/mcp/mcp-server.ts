@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { SwitchboardService } from '../core/service.js';
 import type { AuthPrincipal } from '../core/types.js';
 import { AuthService } from '../auth/auth-service.js';
+import { SwitchboardError } from '../core/errors.js';
 import { BudgetManager } from '../operations/budget.js';
 import { WorkService } from '../work/work-service.js';
 import { registerWorkTools } from '../work/mcp-tools.js';
@@ -242,14 +243,22 @@ export function createSwitchboardMcpServer(
     'rotate_credential',
     {
       new_token: z.string().describe('New bearer token to issue'),
-      old_token: z.string().optional().describe('Existing token being rotated'),
+      old_token: z.string().optional().describe('Existing token being rotated (required: rotation must name the credential being replaced)'),
       grace_period_ms: z.number().int().optional().describe('Grace period in ms where old token remains valid'),
     },
     async (params) => {
+      if (!params.old_token) {
+        throw new SwitchboardError(
+          'INVALID_INPUT',
+          'old_token is required: rotation must name the credential being replaced'
+        );
+      }
       const auth = new AuthService(service.database);
       const result = await auth.rotateToken(principal.projectId, principal.endpointId, params.new_token, {
         oldToken: params.old_token,
         gracePeriodMs: params.grace_period_ms,
+        // Least privilege: an MCP caller renews within its own scopes only.
+        scopes: [...principal.scopes],
       });
       return {
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
@@ -303,6 +312,35 @@ export function createSwitchboardMcpServer(
 
   // Work-lifecycle coordination (SWB-SWEEP-001). Additive: messaging tools are unchanged.
   registerWorkTools(server, new WorkService(service.database), principal);
+
+  // 16. suspend_endpoint (admin or self; domain layer enforces)
+  server.tool(
+    'suspend_endpoint',
+    {
+      endpoint_id: z.string().describe('Endpoint ID to suspend'),
+      reason: z.string().optional().describe('Reason for suspension'),
+    },
+    async (params) => {
+      const res = await service.suspendEndpoint(principal, params.endpoint_id, params.reason);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+      };
+    }
+  );
+
+  // 17. reactivate_endpoint (admin only; domain layer enforces)
+  server.tool(
+    'reactivate_endpoint',
+    {
+      endpoint_id: z.string().describe('Endpoint ID to reactivate'),
+    },
+    async (params) => {
+      const res = await service.reactivateEndpoint(principal, params.endpoint_id);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+      };
+    }
+  );
 
   return server;
 }

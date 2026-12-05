@@ -610,17 +610,14 @@ describe('Sweep consolidation repairs (SWB-CONSOLIDATE-001)', () => {
     const targetAuth = new AuthService(target);
     await targetAuth.createProject(projectId, 'Repairs');
     const targetService = new SwitchboardService(target);
-    const res = await targetService.importData(
-      { endpointId: 'lucy', projectId, scopes: ['read', 'write'], role: 'admin' },
-      exported
-    );
+    // Import is an administrative operation: the merged authority model requires
+    // the explicit 'admin' scope, not merely role: 'admin' (SWB-LIFECYCLE-001 F9).
+    const admin = { endpointId: 'lucy', projectId, scopes: ['read', 'write', 'admin'], role: 'admin' as const };
+    const res = await targetService.importData(admin, exported);
     expect(res.importedCount).toBeGreaterThanOrEqual(1);
 
     const targetWork = new WorkService(target);
-    const restored = await targetWork.get(
-      { endpointId: 'lucy', projectId, scopes: ['read', 'write'], role: 'admin' },
-      'c6-work'
-    );
+    const restored = await targetWork.get(admin, 'c6-work');
     expect(restored.work.state).toBe('IN_PROGRESS');
     expect(restored.work.executorId).toBe('maker');
     expect(restored.work.acceptanceCriteria).toEqual(['restored intact']);
@@ -629,7 +626,10 @@ describe('Sweep consolidation repairs (SWB-CONSOLIDATE-001)', () => {
 
     // A backup round-trips the same manifest.
     const backup = await service.createScheduledBackup(projectId);
-    const restoredBackup = await service.restoreFromBackup(lucy, backup.id);
+    const restoredBackup = await service.restoreFromBackup(
+      { ...lucy, scopes: ['read', 'write', 'admin'] },
+      backup.id
+    );
     expect(restoredBackup.backupId).toBe(backup.id);
   });
 

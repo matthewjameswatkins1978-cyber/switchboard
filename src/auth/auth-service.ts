@@ -9,6 +9,22 @@ export async function sha256(text: string): Promise<string> {
   return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * Provisioning-time invariant: the observer role is read-only by
+ * definition. No credential for an observer endpoint may carry scopes
+ * beyond 'read', on issue or on rotation. Enforcement of scopes on
+ * every operation is the domain authorizer's job; this keeps the
+ * dangerous misconfiguration from being minted in the first place.
+ */
+function assertScopesAllowedForRole(role: string, scopes: string[]): void {
+  if (role === 'observer' && scopes.some((s) => s !== 'read')) {
+    throw new SwitchboardError(
+      'FORBIDDEN',
+      `Role 'observer' is read-only; scopes beyond 'read' cannot be issued`
+    );
+  }
+}
+
 export class AuthService {
   private db: DatabaseSession;
 
@@ -54,6 +70,20 @@ export class AuthService {
       throw new SwitchboardError('UNAUTHORIZED', 'Credential has expired');
     }
 
+    const endpointState = await this.db.queryFirst<{ state: string | null }>(
+      `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+      [row.endpoint_id, row.project_id]
+    );
+    if (endpointState?.state === 'suspended') {
+      throw new SwitchboardError(
+        'SUSPENDED',
+        'Endpoint is suspended — wait for reactivation instead of rotating or re-authenticating'
+      );
+    }
+    if (endpointState?.state === 'retired') {
+      throw new SwitchboardError('UNAUTHORIZED', 'Endpoint has been retired');
+    }
+
     let scopes: string[] = [];
     try {
       scopes = JSON.parse(row.scopes);
@@ -66,6 +96,42 @@ export class AuthService {
       projectId: row.project_id,
       scopes,
       role: row.role ?? 'agent',
+    };
+  }
+
+  async describeCaller(rawToken: string): Promise<{
+    endpointId: string;
+    projectId: string;
+    role: EndpointRole;
+    scopes: string[];
+    state: string;
+    expiresAt: number | null;
+    createdAt: number;
+  }> {
+    // authenticate() enforces presence, revocation and expiry; the row it
+    // matched must still exist here. Never returns token material or hashes.
+    const principal = await this.authenticate(rawToken);
+    const token = rawToken.startsWith('Bearer ') ? rawToken.slice(7).trim() : rawToken.trim();
+    const tokenHash = await sha256(token);
+    const row = await this.db.queryFirst<{
+      expires_at: number | null;
+      created_at: number;
+    }>(`SELECT expires_at, created_at FROM credentials WHERE token_hash = ?`, [tokenHash]);
+    if (!row) {
+      throw new SwitchboardError('UNAUTHORIZED', 'Invalid credentials');
+    }
+    const statusRow = await this.db.queryFirst<{ state: string | null }>(
+      `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+      [principal.endpointId, principal.projectId]
+    );
+    return {
+      endpointId: principal.endpointId,
+      projectId: principal.projectId,
+      role: principal.role,
+      scopes: principal.scopes,
+      state: statusRow?.state ?? 'available',
+      expiresAt: row.expires_at,
+      createdAt: row.created_at,
     };
   }
 
@@ -118,12 +184,37 @@ export class AuthService {
     const now = Date.now();
     const expiresAt = expiresInMs ? now + expiresInMs : null;
 
+    const targetRoleRow = await this.db.queryFirst<{ role: string }>(
+      `SELECT role FROM endpoints WHERE id = ? AND project_id = ?`,
+      [endpointId, projectId]
+    );
+    assertScopesAllowedForRole(targetRoleRow?.role ?? 'agent', scopes);
+
+    const lifecycle = await this.db.queryFirst<{ state: string | null }>(
+      `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+      [endpointId, projectId]
+    );
+    if (lifecycle?.state === 'suspended') {
+      throw new SwitchboardError(
+        'FORBIDDEN',
+        `Cannot issue credentials for suspended endpoint '${endpointId}'; reactivate it first`
+      );
+    }
+    if (lifecycle?.state === 'retired') {
+      throw new SwitchboardError(
+        'FORBIDDEN',
+        `Cannot issue credentials for retired endpoint '${endpointId}'`
+      );
+    }
+
     const existing = await this.db.queryFirst<{
       endpoint_id: string;
       project_id: string;
       revoked: number;
+      scopes: string;
+      expires_at: number | null;
     }>(
-      `SELECT endpoint_id, project_id, revoked FROM credentials WHERE token_hash = ?`,
+      `SELECT endpoint_id, project_id, revoked, scopes, expires_at FROM credentials WHERE token_hash = ?`,
       [tokenHash]
     );
 
@@ -140,11 +231,37 @@ export class AuthService {
           'Cannot issue token: token is already assigned to a different endpoint'
         );
       }
-      // Update existing active token scopes and expiry, never reactivating revoked
-      await this.db.execute(
-        `UPDATE credentials SET scopes = ?, expires_at = ? WHERE token_hash = ? AND revoked = 0`,
-        [JSON.stringify(scopes), expiresAt, tokenHash]
-      );
+      // Immutable replay: an expired row can never be reactivated, and a live
+      // row can only be re-stated identically. Anything else is an explicit
+      // rotation, never a silent mutation of scopes or expiry.
+      if (existing.expires_at !== null && existing.expires_at <= now) {
+        throw new SwitchboardError(
+          'CONFLICT',
+          'Cannot reactivate an expired credential; issue a fresh token'
+        );
+      }
+      let storedScopes: string[] = [];
+      try {
+        storedScopes = JSON.parse(existing.scopes);
+      } catch {
+        storedScopes = [];
+      }
+      const sortedStored = [...storedScopes].sort();
+      const sortedScopes = [...scopes].sort();
+      const sameScopes =
+        sortedStored.length === sortedScopes.length &&
+        sortedStored.every((s, i) => s === sortedScopes[i]);
+      const sameExpiry =
+        (existing.expires_at === null && expiresAt === null) ||
+        (typeof existing.expires_at === 'number' &&
+          typeof expiresAt === 'number' &&
+          Math.abs(existing.expires_at - expiresAt) <= 60000);
+      if (!sameScopes || !sameExpiry) {
+        throw new SwitchboardError(
+          'CONFLICT',
+          'Token is already issued with different parameters; use rotate for replacement'
+        );
+      }
       return;
     }
 
@@ -176,6 +293,11 @@ export class AuthService {
     const newTokenHash = await sha256(newToken);
     const newExpiresAt = options.newExpiresInMs ? now + options.newExpiresInMs : null;
     const scopes = options.scopes ?? ['read', 'write'];
+    const rotateTargetRole = await this.db.queryFirst<{ role: string }>(
+      `SELECT role FROM endpoints WHERE id = ? AND project_id = ?`,
+      [endpointId, projectId]
+    );
+    assertScopesAllowedForRole(rotateTargetRole?.role ?? 'agent', scopes);
 
     await this.db.transaction(async (tx) => {
       const endpoint = await tx.queryFirst<{ id: string }>(

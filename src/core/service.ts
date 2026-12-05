@@ -18,6 +18,7 @@ import type {
   BackupRecord,
 } from './types.js';
 import { SwitchboardError } from './errors.js';
+import { requireOp, requireAdmin, hasScope } from './authorize.js';
 import {
   MAX_BODY_BYTES,
   MAX_BATCH_MESSAGES,
@@ -46,6 +47,39 @@ export async function computeEnvelopeHash(input: OutgoingMessageInput): Promise<
     evidenceRefs: input.evidenceRefs ?? null,
   });
   return await sha256(canonical);
+}
+
+/**
+ * Lifecycle transition guard shared by updateStatus and the sync inline
+ * status path. Lifecycle states are set only through the suspend / retire
+ * operations: presence updates may neither enter them nor leave them.
+ * Returns a FORBIDDEN detail, or null when the transition is allowed.
+ */
+function statusTransitionError(
+  current: string | null,
+  next: string
+): { code: 'FORBIDDEN'; message: string } | null {
+  if (next === 'suspended' || next === 'retired') {
+    return {
+      code: 'FORBIDDEN',
+      message: `Lifecycle state '${next}' cannot be set via status update; use the suspend/retire operations`,
+    };
+  }
+  if (current === 'suspended') {
+    return {
+      code: 'FORBIDDEN',
+      message: 'Endpoint is suspended; reactivate before updating status',
+    };
+  }
+  if (current === 'retired') {
+    return { code: 'FORBIDDEN', message: 'Endpoint is retired; status is terminal' };
+  }
+  return null;
+}
+
+function assertStatusTransition(current: string | null, next: string): void {
+  const err = statusTransitionError(current, next);
+  if (err) throw new SwitchboardError(err.code, err.message);
 }
 
 export class SwitchboardService {
@@ -117,6 +151,7 @@ export class SwitchboardService {
     const start = Date.now();
     try {
       const validated = OutgoingMessageInputSchema.parse(input);
+      requireOp(principal, 'sendMessage');
       const isUrgent = validated.priority === 'urgent';
       await BudgetManager.getInstance().enforceBudget(this.db, principal.projectId, isUrgent);
 
@@ -387,9 +422,18 @@ export class SwitchboardService {
         const acknowledgedReceipts: AckReceipt[] = [];
         const errors: SyncItemError[] = [];
 
-        // 1. Process outgoing messages
+        // 1. Process outgoing messages (write scope; per-item denial keeps
+        // the sync usable for read-only callers)
         if (validated.outgoingMessages && validated.outgoingMessages.length > 0) {
           for (const msg of validated.outgoingMessages) {
+            if (!hasScope(principal, 'write')) {
+              errors.push({
+                id: msg.id,
+                code: 'FORBIDDEN',
+                message: `Operation 'sendMessage' requires 'write' scope`,
+              });
+              continue;
+            }
             // Budget throttle only restricts non-urgent outgoing messages; inbound delivery and acks never blocked
             if (budgetReport.status === 'EXCEEDED_100' && msg.priority !== 'urgent') {
               errors.push({
@@ -412,9 +456,17 @@ export class SwitchboardService {
           }
         }
 
-        // 2. Process acknowledgements
+        // 2. Process acknowledgements (write scope; observers must not ack)
         if (validated.acknowledgements && validated.acknowledgements.length > 0) {
           for (const ack of validated.acknowledgements) {
+            if (!hasScope(principal, 'write')) {
+              errors.push({
+                id: ack.messageId,
+                code: 'FORBIDDEN',
+                message: `Operation 'acknowledge' requires 'write' scope`,
+              });
+              continue;
+            }
             const now = Date.now();
             const delivery = await tx.queryFirst<{ id: number; status: DeliveryStatus }>(
               `SELECT id, status FROM message_deliveries
@@ -454,48 +506,68 @@ export class SwitchboardService {
         let effectiveStatus: { state: EndpointState; updated_at: number } | undefined;
         if (validated.statusUpdate) {
           StatusUpdateInputSchema.parse(validated.statusUpdate);
-          const currentStatus = await tx.queryFirst<{ revision: number }>(
-            `SELECT revision FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
-            [principal.endpointId, principal.projectId]
-          );
-
-          if (
-            validated.statusUpdate.expectedRevision !== undefined &&
-            currentStatus &&
-            currentStatus.revision !== validated.statusUpdate.expectedRevision
-          ) {
+          if (!hasScope(principal, 'write')) {
             errors.push({
               id: principal.endpointId,
-              code: 'CONFLICT',
-              message: `Status revision conflict: current revision is ${currentStatus.revision}, expected ${validated.statusUpdate.expectedRevision}`,
+              code: 'FORBIDDEN',
+              message: `Operation 'updateStatus' requires 'write' scope`,
             });
           } else {
-            await tx.execute(
-              `INSERT INTO endpoint_status
-               (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
-               VALUES (?, ?, ?, ?, 1, ?, ?, ?)
-               ON CONFLICT(endpoint_id) DO UPDATE SET
-                 state = excluded.state,
-                 description = excluded.description,
-                 revision = endpoint_status.revision + 1,
-                 last_heartbeat_at = excluded.last_heartbeat_at,
-                 updated_at = excluded.updated_at,
-                 updated_by = excluded.updated_by`,
-              [
-                principal.endpointId,
-                principal.projectId,
-                validated.statusUpdate.state,
-                validated.statusUpdate.description ?? null,
-                now,
-                now,
-                principal.endpointId,
-              ]
+            const currentStatus = await tx.queryFirst<{ revision: number; state: string }>(
+              `SELECT revision, state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+              [principal.endpointId, principal.projectId]
             );
-            effectiveStatus = { state: validated.statusUpdate.state, updated_at: now };
+
+            const transitionError = statusTransitionError(
+              currentStatus?.state ?? null,
+              validated.statusUpdate.state
+            );
+            if (
+              validated.statusUpdate.expectedRevision !== undefined &&
+              currentStatus &&
+              currentStatus.revision !== validated.statusUpdate.expectedRevision
+            ) {
+              errors.push({
+                id: principal.endpointId,
+                code: 'CONFLICT',
+                message: `Status revision conflict: current revision is ${currentStatus.revision}, expected ${validated.statusUpdate.expectedRevision}`,
+              });
+            } else if (transitionError) {
+              errors.push({
+                id: principal.endpointId,
+                code: transitionError.code,
+                message: transitionError.message,
+              });
+            } else {
+              await tx.execute(
+                `INSERT INTO endpoint_status
+                 (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
+                 VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                 ON CONFLICT(endpoint_id) DO UPDATE SET
+                   state = excluded.state,
+                   description = excluded.description,
+                   revision = endpoint_status.revision + 1,
+                   last_heartbeat_at = excluded.last_heartbeat_at,
+                   updated_at = excluded.updated_at,
+                   updated_by = excluded.updated_by`,
+                [
+                  principal.endpointId,
+                  principal.projectId,
+                  validated.statusUpdate.state,
+                  validated.statusUpdate.description ?? null,
+                  now,
+                  now,
+                  principal.endpointId,
+                ]
+              );
+              effectiveStatus = { state: validated.statusUpdate.state, updated_at: now };
+            }
           }
         }
 
-        // 4. Retrieve inbound messages
+        // 4. Retrieve inbound messages (read scope; a credential without it
+        // completes the sync with an empty inbox and a synthetic error)
+        const canRead = hasScope(principal, 'read');
         const fromSeq = this.decodeCursor(validated.sinceCursor);
         const limit = Math.min(validated.limit ?? MAX_BATCH_MESSAGES, MAX_BATCH_MESSAGES);
 
@@ -517,12 +589,14 @@ export class SwitchboardService {
 
         querySql += ` ORDER BY d.sequence ASC LIMIT ?`;
 
-        const rows = await tx.query<any>(querySql, [
-          principal.projectId,
-          principal.endpointId,
-          fromSeq,
-          limit + 1, // +1 to check hasMore
-        ]);
+        const rows = canRead
+          ? await tx.query<any>(querySql, [
+              principal.projectId,
+              principal.endpointId,
+              fromSeq,
+              limit + 1, // +1 to check hasMore
+            ])
+          : [];
 
         const hasMore = rows.length > limit;
         const pageRows = rows.slice(0, limit);
@@ -619,6 +693,14 @@ export class SwitchboardService {
 
         const nextCursor = this.encodeCursor(maxSeqSeen);
 
+        if (!canRead) {
+          errors.push({
+            id: 'inbound',
+            code: 'FORBIDDEN',
+            message: `Operation 'sync/inbound' requires 'read' scope`,
+          });
+        }
+
         return {
           storedReceipts,
           acknowledgedReceipts,
@@ -663,6 +745,7 @@ export class SwitchboardService {
     principal: AuthPrincipal,
     options?: { limit?: number; offset?: number }
   ): Promise<{ deliveries: MessageEnvelope[]; total: number }> {
+    requireOp(principal, 'getInbox');
     const limit = Math.min(options?.limit ?? MAX_BATCH_MESSAGES, MAX_BATCH_MESSAGES);
     const offset = options?.offset ?? 0;
 
@@ -725,6 +808,7 @@ export class SwitchboardService {
   async acknowledge(principal: AuthPrincipal, acks: AckInput[]): Promise<AckReceipt[]> {
     const start = Date.now();
     try {
+      requireOp(principal, 'acknowledge');
       const results = await this.db.transaction(async (tx) => {
         const receipts: AckReceipt[] = [];
         const now = Date.now();
@@ -791,6 +875,7 @@ export class SwitchboardService {
     messageId: string,
     senderId?: string
   ): Promise<MessageEnvelope> {
+    requireOp(principal, 'getMessage');
     let sql = `
       SELECT
         m.id, m.sender_id, m.project_id, m.recipient_type, m.recipient_id,
@@ -885,6 +970,7 @@ export class SwitchboardService {
     threadId: string,
     limit = 50
   ): Promise<MessageEnvelope[]> {
+    requireOp(principal, 'getThread');
     const rows = await this.db.query<any>(
       `SELECT
          m.id, m.sender_id, m.project_id, m.recipient_type, m.recipient_id,
@@ -933,6 +1019,7 @@ export class SwitchboardService {
    * List endpoints in project and check stale presence
    */
   async listEndpoints(principal: AuthPrincipal): Promise<EndpointStatusRecord[]> {
+    requireOp(principal, 'listEndpoints');
     const rows = await this.db.query<any>(
       `SELECT e.id as endpoint_id, e.project_id, s.state, s.description,
               s.revision, s.last_heartbeat_at, s.updated_at, s.updated_by
@@ -965,6 +1052,7 @@ export class SwitchboardService {
    * Get single endpoint status
    */
   async getStatus(principal: AuthPrincipal, endpointId: string): Promise<EndpointStatusRecord> {
+    requireOp(principal, 'getStatus');
     const row = await this.db.queryFirst<any>(
       `SELECT endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by
        FROM endpoint_status
@@ -1000,13 +1088,15 @@ export class SwitchboardService {
     input: StatusUpdateInput
   ): Promise<EndpointStatusRecord> {
     const validated = StatusUpdateInputSchema.parse(input);
+    requireOp(principal, 'updateStatus');
     const now = Date.now();
 
     await this.db.transaction(async (tx) => {
-      const existing = await tx.queryFirst<{ revision: number }>(
-        `SELECT revision FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+      const existing = await tx.queryFirst<{ revision: number; state: string }>(
+        `SELECT revision, state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
         [principal.endpointId, principal.projectId]
       );
+      assertStatusTransition(existing?.state ?? null, validated.state);
 
       if (
         validated.expectedRevision !== undefined &&
@@ -1049,6 +1139,7 @@ export class SwitchboardService {
    * Get coordination board overview
    */
   async getBoard(principal: AuthPrincipal): Promise<BoardSummary> {
+    requireOp(principal, 'getBoard');
     const endpoints = await this.listEndpoints(principal);
 
     const unackedRow = await this.db.queryFirst<{ cnt: number }>(
@@ -1125,6 +1216,7 @@ export class SwitchboardService {
    * Export all data for project with checksum
    */
   async exportData(principal: AuthPrincipal): Promise<ExportData> {
+    requireOp(principal, 'exportData');
     const projects = await this.db.query<any>(`SELECT id, name, created_at FROM projects WHERE id = ?`, [
       principal.projectId,
     ]);
@@ -1350,6 +1442,8 @@ export class SwitchboardService {
    * Import data and restore state with integrity verification
    */
   async importData(principal: AuthPrincipal, data: ExportData): Promise<{ importedCount: number }> {
+    requireAdmin(principal, 'importData');
+    requireOp(principal, 'importData');
     const { checksumSha256, ...dataWithoutChecksum } = data;
     const computedChecksum = await sha256(JSON.stringify(dataWithoutChecksum));
 
@@ -1607,6 +1701,7 @@ export class SwitchboardService {
     name: string,
     initialMembers: string[] = []
   ): Promise<void> {
+    requireOp(principal, 'createChannel');
     const now = Date.now();
     await this.db.transaction(async (tx) => {
       await tx.execute(
@@ -1636,6 +1731,7 @@ export class SwitchboardService {
     channelId: string,
     endpointId: string
   ): Promise<void> {
+    requireOp(principal, 'addChannelMember');
     const channel = await this.db.queryFirst<{ id: string }>(
       `SELECT id FROM channels WHERE id = ? AND project_id = ?`,
       [channelId, principal.projectId]
@@ -1666,6 +1762,7 @@ export class SwitchboardService {
     principal: AuthPrincipal,
     options?: { limit?: number; offset?: number }
   ): Promise<{ deadLetters: MessageEnvelope[]; total: number }> {
+    requireOp(principal, 'getDeadLetters');
     const limit = Math.min(options?.limit ?? MAX_BATCH_MESSAGES, MAX_BATCH_MESSAGES);
     const offset = options?.offset ?? 0;
 
@@ -1735,6 +1832,7 @@ export class SwitchboardService {
     principal: AuthPrincipal,
     deliveryId: number | string
   ): Promise<{ success: boolean; deliveryId: number; status: 'STORED' }> {
+    requireOp(principal, 'requeueDeadLetter');
     const delivery = await this.db.queryFirst<{
       id: number;
       project_id: string;
@@ -1788,9 +1886,8 @@ export class SwitchboardService {
     targetEndpointId: string,
     reason?: string
   ): Promise<{ endpointId: string; status: 'retired' }> {
-    if (principal.role !== 'admin' && principal.endpointId !== targetEndpointId) {
-      throw new SwitchboardError('FORBIDDEN', 'Admin privileges required to retire endpoints');
-    }
+    requireAdmin(principal, 'retireEndpoint');
+    requireOp(principal, 'retireEndpoint');
 
     const endpoint = await this.db.queryFirst<{ id: string; project_id: string }>(
       `SELECT id, project_id FROM endpoints WHERE id = ? AND project_id = ?`,
@@ -1837,6 +1934,102 @@ export class SwitchboardService {
       endpointId: targetEndpointId,
       status: 'retired',
     };
+  }
+
+  /**
+   * Suspend an endpoint: credential-plane enforcement (authenticate rejects
+   * tokens of suspended endpoints with SUSPENDED) with presence reflecting
+   * the state. An admin may suspend any endpoint; a non-admin may suspend
+   * only itself. Suspension is reversible via reactivateEndpoint;
+   * credentials are NOT revoked, so reactivation restores service without
+   * reissuance. Retired endpoints cannot be suspended (terminal).
+   */
+  async suspendEndpoint(
+    principal: AuthPrincipal,
+    targetEndpointId: string,
+    reason?: string
+  ): Promise<EndpointStatusRecord> {
+    requireOp(principal, 'suspendEndpoint');
+    const isAdmin = principal.role === 'admin';
+    if (!isAdmin && principal.endpointId !== targetEndpointId) {
+      throw new SwitchboardError('FORBIDDEN', 'Permission denied to suspend another endpoint');
+    }
+
+    const endpoint = await this.db.queryFirst<{ id: string }>(
+      `SELECT id FROM endpoints WHERE id = ? AND project_id = ?`,
+      [targetEndpointId, principal.projectId]
+    );
+    if (!endpoint) {
+      throw new SwitchboardError('NOT_FOUND', `Endpoint '${targetEndpointId}' not found`);
+    }
+
+    const now = Date.now();
+    const description = reason ?? 'Endpoint suspended';
+    await this.db.transaction(async (tx) => {
+      const current = await tx.queryFirst<{ state: string }>(
+        `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+        [targetEndpointId, principal.projectId]
+      );
+      if (current?.state === 'retired') {
+        throw new SwitchboardError(
+          'FORBIDDEN',
+          'Endpoint is retired; a retired endpoint cannot be suspended'
+        );
+      }
+      await tx.execute(
+        `INSERT INTO endpoint_status
+         (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
+         VALUES (?, ?, 'suspended', ?, 1, ?, ?, ?)
+         ON CONFLICT(endpoint_id) DO UPDATE SET
+           state = 'suspended',
+           description = excluded.description,
+           revision = endpoint_status.revision + 1,
+           updated_at = excluded.updated_at,
+           updated_by = excluded.updated_by`,
+        [targetEndpointId, principal.projectId, description, now, now, principal.endpointId]
+      );
+    });
+
+    return await this.getStatus(principal, targetEndpointId);
+  }
+
+  /**
+   * Reactivate a suspended endpoint. Admin only: self-reactivation would
+   * defeat the purpose of suspension. Retired endpoints are terminal and
+   * cannot be reactivated. Reactivating a non-suspended endpoint is a
+   * no-op returning current status.
+   */
+  async reactivateEndpoint(
+    principal: AuthPrincipal,
+    targetEndpointId: string
+  ): Promise<EndpointStatusRecord> {
+    requireAdmin(principal, 'reactivateEndpoint');
+    requireOp(principal, 'reactivateEndpoint');
+    const current = await this.db.queryFirst<{ state: string }>(
+      `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+      [targetEndpointId, principal.projectId]
+    );
+    if (!current) {
+      throw new SwitchboardError('NOT_FOUND', `Endpoint '${targetEndpointId}' not found`);
+    }
+    if (current.state === 'retired') {
+      throw new SwitchboardError(
+        'FORBIDDEN',
+        'Endpoint is retired; reactivation is not permitted'
+      );
+    }
+    if (current.state !== 'suspended') {
+      return await this.getStatus(principal, targetEndpointId);
+    }
+    const now = Date.now();
+    await this.db.execute(
+      `UPDATE endpoint_status
+       SET state = 'available', description = ?, revision = revision + 1,
+           last_heartbeat_at = ?, updated_at = ?, updated_by = ?
+       WHERE endpoint_id = ? AND project_id = ?`,
+      ['Endpoint reactivated', now, now, principal.endpointId, targetEndpointId, principal.projectId]
+    );
+    return await this.getStatus(principal, targetEndpointId);
   }
 
   /**
@@ -1896,6 +2089,8 @@ export class SwitchboardService {
    * List recorded backups for project across DB and external storage
    */
   async listBackups(principal: AuthPrincipal): Promise<BackupRecord[]> {
+    requireAdmin(principal, 'listBackups');
+    requireOp(principal, 'listBackups');
     const rows = await this.db.query<{
       id: string;
       project_id: string;
@@ -1945,9 +2140,8 @@ export class SwitchboardService {
     principal: AuthPrincipal,
     backupId: string
   ): Promise<{ importedCount: number; backupId: string }> {
-    if (principal.role !== 'admin') {
-      throw new SwitchboardError('FORBIDDEN', 'Admin privileges required to restore from backup');
-    }
+    requireAdmin(principal, 'restoreFromBackup');
+    requireOp(principal, 'restoreFromBackup');
 
     let manifestJson: string | null = null;
     const row = await this.db.queryFirst<{ manifest_json: string }>(

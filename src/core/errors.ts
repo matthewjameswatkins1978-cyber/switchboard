@@ -6,6 +6,7 @@ export type SwitchboardErrorCode =
   | 'CONFLICT'
   | 'PAYLOAD_TOO_LARGE'
   | 'THROTTLED'
+  | 'SUSPENDED'
   | 'INTERNAL_ERROR'
   | 'UNAVAILABLE';
 
@@ -55,6 +56,12 @@ export class SwitchboardError extends Error {
           break;
         case 'THROTTLED':
           this.statusCode = 429;
+          break;
+        case 'SUSPENDED':
+          // Distinct from UNAUTHORIZED (re-authenticate) and FORBIDDEN
+          // (insufficient scope): the credential is valid but the endpoint
+          // is administratively suspended — wait for reactivation.
+          this.statusCode = 403;
           break;
         case 'UNAVAILABLE':
           this.statusCode = 503;
