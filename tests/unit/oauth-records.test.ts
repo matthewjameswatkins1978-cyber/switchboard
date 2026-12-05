@@ -32,7 +32,8 @@ class FakeStore implements OAuthRecordStore {
         (row.expiration === undefined || row.expiration > this.now))
       .map(([name]) => name)
       .sort();
-    const after = options.cursor === undefined ? live : live.filter(name => name > options.cursor!);
+    const cursor = options.cursor;
+    const after = cursor === undefined ? live : live.filter(name => name > cursor);
     const limit = options.limit ?? 1000;
     const page = after.slice(0, limit);
     return {
@@ -56,7 +57,7 @@ describe('retireArbitraryExpiry', () => {
     store.seed('grant:lucy-chat:g1', { refreshTokenId: 'abc', expiresAt: store.now + 90 * DAY }, 90 * DAY);
     store.seed('client:c1', { clientId: 'c1', registrationExpiresAt: store.now + 90 * DAY }, 90 * DAY);
 
-    expect(await retireArbitraryExpiry(store)).toBe(true);
+    expect(await retireArbitraryExpiry(store)).toBe(2);
 
     const grant = (await store.get('grant:lucy-chat:g1', 'json')) as Record<string, unknown>;
     expect(grant).toEqual({ refreshTokenId: 'abc' });
@@ -64,7 +65,6 @@ describe('retireArbitraryExpiry', () => {
     const client = (await store.get('client:c1', 'json')) as Record<string, unknown>;
     expect(client).toEqual({ clientId: 'c1' });
     expect(store.rows.get('client:c1')?.expiration).toBeUndefined();
-    expect(store.rows.get('config:authorization-never-expires')?.expiration).toBeUndefined();
   });
 
   it('does not resurrect a record whose deadline has already passed', async () => {
@@ -74,19 +74,19 @@ describe('retireArbitraryExpiry', () => {
       expiration: store.now - 100,
     });
 
-    await retireArbitraryExpiry(store);
+    expect(await retireArbitraryExpiry(store)).toBe(0);
 
     expect(await store.get('grant:lucy-chat:expired')).toBeNull();
     expect(store.rows.get('grant:lucy-chat:expired')?.expiration).toBe(store.now - 100);
     expect(store.rows.has('grant:lucy-chat:revoked')).toBe(false);
   });
 
-  it('is idempotent', async () => {
+  it('writes nothing once no record carries a deadline', async () => {
     const store = new FakeStore();
     store.seed('client:c1', { clientId: 'c1', registrationExpiresAt: store.now + 90 * DAY }, 90 * DAY);
-    expect(await retireArbitraryExpiry(store)).toBe(true);
+    expect(await retireArbitraryExpiry(store)).toBe(1);
     const writesAfterFirstRun = store.writes;
-    expect(await retireArbitraryExpiry(store)).toBe(false);
+    expect(await retireArbitraryExpiry(store)).toBe(0);
     expect(store.writes).toBe(writesAfterFirstRun);
   });
 

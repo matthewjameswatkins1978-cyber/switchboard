@@ -128,17 +128,17 @@ export interface OAuthRecordStore {
 // version that imposed a deadline has to lose that deadline when this version takes
 // over. A live grant or client registration is rewritten without the stamp and
 // without its KV expiration; a record whose deadline has already passed is left to
-// expire, so an expired or revoked grant cannot be resurrected. Idempotent: the
-// marker makes every later run one read.
-const permanentMarker = 'config:authorization-never-expires';
+// expire, so an expired or revoked grant cannot be resurrected. Nothing here is
+// naively repeatable state: a run over a store with no stamps writes nothing, so the
+// check is safe on every authorization request.
 const deadlineFields: [prefix: string, field: string][] = [
   ['grant:', 'expiresAt'],
   ['client:', 'registrationExpiresAt'],
 ];
 
-export async function retireArbitraryExpiry(store: OAuthRecordStore): Promise<boolean> {
-  if (await store.get(permanentMarker) !== null) return false;
+export async function retireArbitraryExpiry(store: OAuthRecordStore): Promise<number> {
   const now = nowSeconds();
+  let retired = 0;
   for (const [prefix, field] of deadlineFields) {
     let cursor: string | undefined;
     do {
@@ -153,14 +153,14 @@ export async function retireArbitraryExpiry(store: OAuthRecordStore): Promise<bo
           continue;
         }
         const deadline = record[field];
-        if (typeof deadline === 'number' && deadline <= now) continue;
+        if (typeof deadline !== 'number' || deadline <= now) continue;
         delete record[field];
         await store.put(key.name, JSON.stringify(record),
           key.metadata === undefined ? undefined : { metadata: key.metadata });
+        retired += 1;
       }
       cursor = page.list_complete ? undefined : page.cursor;
     } while (cursor);
   }
-  await store.put(permanentMarker, '1');
-  return true;
+  return retired;
 }
