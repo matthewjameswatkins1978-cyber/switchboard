@@ -133,8 +133,11 @@ suite('real Worker (workerd) + real D1 runtime lifecycle verification', () => {
         await worker.stop();
       }
 
-      // Apply the lifecycle migration the way an operator must, then re-verify.
+      // Apply the operator migrations, then re-verify. 0005 widens endpoint_status
+      // for suspension; 0006 (ACCESS-001-SWB) is also required on every request
+      // because authenticate() consults canonical access state.
       wrangler(['d1', 'execute', 'switchboard-db', '--local', '--file=src/db/migrations/0005_suspended_state.sql', '--yes']);
+      wrangler(['d1', 'execute', 'switchboard-db', '--local', '--file=src/db/migrations/0006_access_grants.sql', '--yes']);
       const afterDdl = endpointStatusDdl();
       expect(afterDdl.includes("'suspended'")).toBe(true);
 

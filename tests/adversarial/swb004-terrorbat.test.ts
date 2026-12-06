@@ -658,9 +658,9 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
   // 9. Real D1 Runtime Tests via Wrangler Local
   it('validates schema and qualifies multi-client messaging through wrangler local Worker and D1 runtime', async () => {
     // 1. Ensure schema is self-contained and applied non-interactively
+    // SWB-004: sequential calls - newline-joined && breaks /bin/sh on Linux CI
     execSync(
-      `npx wrangler d1 execute switchboard-db --local --file=src/db/migrations/0001_initial_schema.sql --yes
-     && npx wrangler d1 execute switchboard-db --local --file=src/db/migrations/0006_access_grants.sql --yes`,
+      `npx wrangler d1 execute switchboard-db --local --file=src/db/migrations/0001_initial_schema.sql --yes`,
       { encoding: 'utf8', stdio: 'pipe', timeout: 60000 }
     );
     // ACCESS-001-SWB: separate sequential call - Windows cmd cannot chain
