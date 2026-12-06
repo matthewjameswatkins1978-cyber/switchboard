@@ -214,4 +214,57 @@ describe('Machine enrolment (SWB-ENROL-001)', () => {
     const again = await enrol('pi-host-e-001', 'fresh-token-f-0123456789abcd');
     expect(again.status).toBe(409);
   });
+  // LATCHKEY-SWB-GO-LIVE: the local continuous suite pre-registered identities
+  // through AuthService, which is not a fresh join. This proves the real
+  // enrolment ROUTE admits a new Pi endpoint, and that the enrolled endpoint
+  // then exchanges an addressed message, an acknowledgement and a reply through
+  // HTTP routes using only its own issued credential.
+  it('enrols through the real route and exchanges an addressed reply and ack', async () => {
+    const enrolVia = (id: string, token: string) => request('POST', '/api/v1/enrol', 'enroller-token-trusted-machine-0001', { id, name: id, token });
+    const senderToken = 'preflight-sender-token-000000001';
+    const receiverToken = 'preflight-receiver-token-00000001';
+    const sender = await enrolVia('pi-preflight-sender', senderToken);
+    expect(sender.status).toBe(201);
+    expect(sender.body.status).toBe('enrolled');
+    const receiver = await enrolVia('pi-preflight-receiver', receiverToken);
+    expect(receiver.status).toBe(201);
+
+    // The issued credential authenticates on a real route, with no fixture help.
+    const who = await request('GET', '/api/v1/auth/identity', senderToken);
+    expect(who.status).toBe(200);
+
+    const sent = await request('POST', '/api/v1/sync', senderToken, {
+      outgoingMessages: [{
+        id: 'preflight-msg-1', recipientType: 'endpoint', recipientId: 'pi-preflight-receiver',
+        kind: 'chat/text.v1', subject: 'Preflight', payload: { text: 'hello' },
+      }],
+    });
+    expect(sent.status).toBe(200);
+
+    const inbox = await request('POST', '/api/v1/sync', receiverToken, {});
+    expect(inbox.status).toBe(200);
+    const inbound = (inbox.body.inboundMessages as Array<{ id: string; senderId: string }>)
+      .find((m) => m.id === 'preflight-msg-1');
+    expect(inbound?.senderId).toBe('pi-preflight-sender');
+
+    const ackAndReply = await request('POST', '/api/v1/sync', receiverToken, {
+      acknowledgements: [{ messageId: 'preflight-msg-1', senderId: 'pi-preflight-sender' }],
+      outgoingMessages: [{
+        id: 'preflight-reply-1', recipientType: 'endpoint', recipientId: 'pi-preflight-sender',
+        kind: 'chat/text.v1', subject: 'Re: Preflight', payload: { text: 'ack' },
+        replyToId: 'preflight-msg-1',
+      }],
+    });
+    expect(ackAndReply.status).toBe(200);
+
+    const back = await request('POST', '/api/v1/sync', senderToken, {});
+    const reply = (back.body.inboundMessages as Array<{ id: string; replyToId: string | null }>)
+      .find((m) => m.id === 'preflight-reply-1');
+    expect(reply?.replyToId).toBe('preflight-msg-1');
+    // The acknowledgement is durable, not merely optimistic.
+    const afterAck = await request('POST', '/api/v1/sync', receiverToken, {});
+    expect((afterAck.body.inboundMessages as Array<{ id: string }>).some((m) => m.id === 'preflight-msg-1')).toBe(false);
+  });
+
 });
+
