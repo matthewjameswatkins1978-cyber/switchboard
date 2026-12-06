@@ -43,6 +43,11 @@ const runtimeOptions = () => convertV4MiniflareOptions({
   d1Databases: ['DB'],
   kvNamespaces: ['OAUTH_KV'],
   ratelimits: { CHATGPT_OAUTH_LIMIT: { namespace_id: '106', simple: { limit: 60, period: 60 } } },
+  // ACCESS-001-SWB-R2 / SWB-007: OAuth state is a serialized SQLite-backed
+  // Durable Object. A missing binding now fails closed (503), so exercising
+  // the real consent/grant path requires the binding the private staging
+  // config supplies.
+  durableObjects: { CHATGPT_OAUTH_STATE: { className: 'ChatGptOAuthState', useSQLite: true } },
   resourcePersistencePath: join(temporary, 'persist'),
   bindings: {
     CHATGPT_OAUTH_DISABLED: '0',
