@@ -15,6 +15,9 @@ const resource = origin + '/mcp/chatgpt';
 const redirect = 'https://client.example/callback';
 const owner = randomBytes(32).toString('hex');
 const bearer = randomBytes(32).toString('hex');
+// LATCHKEY-SWB-LOCAL-ACCEPT: synthetic local admin credential so the
+// access lifecycle runs through the supported HTTP route in this same run.
+const adminToken = randomBytes(32).toString('hex');
 const digest = (s: string) => createHash('sha256').update(s);
 // workerd confines module paths to the working directory: a bundle unpacked
 // under the OS temp directory resolves as `../..` and aborts the runtime with
@@ -69,6 +72,8 @@ beforeAll(async () => {
   await auth.registerEndpoint('fictional-workshop', 'fictional-peer', 'Peer');
   await auth.registerEndpoint('other-workshop', 'other-agent', 'Other');
   await auth.issueToken('fictional-workshop', 'fictional-peer', bearer);
+  await auth.registerEndpoint('fictional-workshop', 'fictional-admin', 'Admin', 'admin');
+  await auth.issueToken('fictional-workshop', 'fictional-admin', adminToken, ['read', 'write', 'admin']);
 });
 
 afterAll(async () => {
@@ -196,6 +201,63 @@ it('qualifies OAuth discovery, approval, isolation, messaging and revocation in 
     await lucy.close();
     await peer.close();
   }
+
+  // LATCHKEY-SWB-LOCAL-ACCEPT: grant / deny / regrant / revoke through the
+  // supported admin route, in the SAME local runtime and run as the consent,
+  // PKCE, token and messaging steps above - one continuous round trip rather
+  // than several adjacent suites.
+  const accessCall = (route: string, body: unknown) => request(route, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + adminToken },
+    body: JSON.stringify(body),
+  });
+  const peerCanWrite = async (): Promise<boolean> => {
+    const client = await connect(origin + '/mcp', bearer);
+    try {
+      const result = await client.callTool({ name: 'send_message', arguments: {
+        id: 'fictional-access-probe-' + Math.random().toString(36).slice(2),
+        recipient_type: 'endpoint', recipient_id: 'lucy-chat',
+        kind: 'test.access.v1', subject: 'Access probe', payload: '{}',
+      } });
+      return result.isError !== true;
+    } finally {
+      await client.close();
+    }
+  };
+  // Baseline: the peer's legacy credential still writes before any canonical row.
+  expect(await peerCanWrite()).toBe(true);
+
+  const granted = await accessCall('/api/v1/access/set', {
+    request_id: 'local-accept-grant-1', identity_id: 'fictional-peer',
+    grants: [{ scope: 'fictional-workshop', permissions: ['read'] }],
+  });
+  expect(granted.status).toBe(200);
+  const grantedReceipt = await granted.json() as { revision: number; outcome: string };
+  expect(grantedReceipt.outcome).toBe('applied');
+  expect(grantedReceipt.revision).toBeGreaterThan(0);
+  // DENY: a read-only canonical grant now overrides the legacy write scope.
+  expect(await peerCanWrite()).toBe(false);
+
+  const regranted = await accessCall('/api/v1/access/set', {
+    request_id: 'local-accept-regrant-1', identity_id: 'fictional-peer',
+    expected_revision: grantedReceipt.revision,
+    grants: [{ scope: 'fictional-workshop', permissions: ['read', 'write'] }],
+  });
+  expect(regranted.status).toBe(200);
+  const regrantedReceipt = await regranted.json() as { revision: number };
+  expect(regrantedReceipt.revision).toBe(grantedReceipt.revision + 1);
+  expect(await peerCanWrite()).toBe(true);
+
+  const revoked = await accessCall('/api/v1/access/revoke', {
+    request_id: 'local-accept-revoke-1', identity_id: 'fictional-peer',
+  });
+  expect(revoked.status).toBe(200);
+  expect(await peerCanWrite()).toBe(false);
+  // The identity reads back as an explicit tombstone, never silent legacy fallback.
+  const readback = await accessCall('/api/v1/access/get', { identity_id: 'fictional-peer' });
+  expect(readback.status).toBe(200);
+  const stateBody = await readback.json() as { grants: Array<{ permissions: string[] }> };
+  expect(stateBody.grants.every((g) => g.permissions.length === 0)).toBe(true);
   const refresh = (extra: Record<string, string> = {}) => request(path(issuer.token_endpoint),
     form({ grant_type: 'refresh_token', refresh_token, client_id, resource, ...extra }));
   expect((await refresh({ scope: 'admin' })).status).toBe(400);
