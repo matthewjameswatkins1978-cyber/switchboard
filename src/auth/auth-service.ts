@@ -1065,64 +1065,103 @@ export class AuthService {
     // ACCESS-001-SWB-R1: the expected_revision guard is checked FIRST in the
     // transaction (before any grant upsert can bump the revision); the
     // receipt insert itself is then unconditional inside the same tx.
-    const receiptSql =
+    // ACCESS-001-SWB-D1-FINAL: a transaction is NOT a serialized session on
+    // D1. D1TransactionSession.transaction() is fn(this) and query() executes
+    // immediately against COMMITTED state while writes queue for one batch, so
+    // reading the revision "inside" the transaction proved nothing about the
+    // state the batch would commit against, and under concurrent HTTP bearer
+    // writes two requests could both pass the guard and both name the same
+    // receipt revision. The guard therefore has to live INSIDE the batch: the
+    // receipt INSERT runs FIRST and CAS-compares the observed revision against
+    // the MAX(revision) seen at batch execution. access_receipts.receipt is
+    // NOT NULL, so a mismatch inserts NULL and aborts the whole native batch
+    // (D1 aborts the sequence, SQLite rolls back its savepoint) before any
+    // grant row can move. A duplicate request_id aborts the same way on the
+    // receipt PK, so a lost duplicate writes nothing and replays its receipt.
+    const casReceiptSql =
       `INSERT INTO access_receipts (actor_id, request_id, operation, payload_hash, receipt, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`;
-    let receipt: Record<string, unknown>;
-    try {
-      receipt = await this.db.transaction(async (tx) => {
-        // ACCESS-001-SWB-R1: the receipt goes through the SAME transaction
-        // handle as the grants, so receipt and mutation commit or roll back
-        // together instead of the receipt leaking out via the outer session.
-        // ACCESS-001-SWB-R2 (Latchkey review): the committed state is read
-        // INSIDE the serialized transaction, so the guard and the receipt
-        // describe exactly the state this mutation is serialized against
-        // (the pre-transaction read above stays only for early no-op paths
-        // such as pending_binding and denied changes).
-        const txState = await this.readAccessStateOf(tx, projectId, input.identityId);
-        if (typeof input.expectedRevision === 'number' && txState.revision !== input.expectedRevision) {
-          throw new SwitchboardError(
-            'CONFLICT',
-            `expected_revision ${input.expectedRevision} no longer matches the committed revision`,
-          );
+       VALUES (?, ?, ?, ?, CASE
+               WHEN (SELECT COALESCE(MAX(revision), 0) FROM access_grants
+                      WHERE project_id = ? AND endpoint_id = ?) = ?
+               THEN ? ELSE NULL END, ?)`;
+    // The two aborts are both constraint failures, so classify before the
+    // generic constraint branch: a NOT NULL hit is a lost CAS, not a duplicate.
+    const casAbort = (err: unknown): boolean =>
+      /NOT NULL constraint failed: access_receipts\.receipt/i.test(
+        err instanceof Error ? err.message : String(err));
+    const maxAttempts = 4;
+    let receipt: Record<string, unknown> | undefined;
+    for (let attempt = 1; receipt === undefined; attempt += 1) {
+      // Fresh snapshot every attempt: a CAS abort means another writer
+      // committed between our read and our batch, and nothing of ours landed,
+      // so the only correct move is to recompute from committed state rather
+      // than widen the transaction.
+      const txState = await this.readAccessState(projectId, input.identityId);
+      if (typeof input.expectedRevision === 'number' && txState.revision !== input.expectedRevision) {
+        throw new SwitchboardError(
+          'CONFLICT',
+          `expected_revision ${input.expectedRevision} no longer matches the committed revision`,
+        );
+      }
+      const observedRevision = txState.revision;
+      // The CAS is what makes this exact: the batch only commits if
+      // observedRevision was still the committed revision at execution time,
+      // and each grant upsert bumps MAX(revision) by exactly one, so the
+      // committed revision is observed + rows written. A receipt can never
+      // name a revision that never existed.
+      const committed: Record<string, unknown> = {
+        request_id: input.requestId,
+        identity_id: input.identityId,
+        provider: 'switchboard',
+        actor_id: actor.endpointId,
+        before: txState.grants.map((g) => ({ scope: g.scope, permissions: g.permissions })),
+        after,
+        revision: observedRevision + desired.length,
+        outcome: 'applied',
+        effective_verified: false, // verified by readback below, before returning
+        binding_status: txState.bindingStatus,
+      };
+      try {
+        await this.db.transaction(async (tx) => {
+          await tx.execute(casReceiptSql, [
+            actor.endpointId, input.requestId, op, payloadHash,
+            projectId, input.identityId, observedRevision,
+            JSON.stringify(committed), now,
+          ]);
+          for (const d of desired) await tx.execute(grantSql, grantParamsFor(d));
+        });
+        receipt = committed;
+        break;
+      } catch (err) {
+        if (casAbort(err)) {
+          // A caller-supplied expectation is a promise about committed state;
+          // losing that race is a typed conflict, never a silent retry.
+          if (typeof input.expectedRevision === 'number') {
+            throw new SwitchboardError(
+              'CONFLICT',
+              `expected_revision ${input.expectedRevision} no longer matches the committed revision`,
+            );
+          }
+          if (attempt >= maxAttempts) {
+            throw new SwitchboardError(
+              'CONFLICT',
+              `access change did not commit after ${maxAttempts} concurrent attempts; re-read access state and retry with a fresh request_id`,
+            );
+          }
+          continue;
         }
-        for (const d of desired) await tx.execute(grantSql, grantParamsFor(d));
-        // ACCESS-001-SWB-R2 (Latchkey review): the receipt names the revision
-        // the database ACTUALLY committed for this request. Inside the
-        // serialized transaction every grant upsert bumps the identity's
-        // MAX(revision) by exactly one (the SQL computes it per statement),
-        // so the committed revision is deterministic and can never name a
-        // revision that never existed - the pre-read nextRevision could.
-        const committedRevision = txState.revision + desired.length;
-        const committed: Record<string, unknown> = {
-          request_id: input.requestId,
-          identity_id: input.identityId,
-          provider: 'switchboard',
-          actor_id: actor.endpointId,
-          before: txState.grants.map((g) => ({ scope: g.scope, permissions: g.permissions })),
-          after,
-          revision: committedRevision,
-          outcome: 'applied',
-          effective_verified: false, // verified by readback below, before returning
-          binding_status: txState.bindingStatus,
-        };
-        await tx.execute(receiptSql, [
-          actor.endpointId, input.requestId, op, payloadHash, JSON.stringify(committed), now,
-        ]);
-        return committed;
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!/UNIQUE|CONSTRAINT|already exists/i.test(msg)) throw err;
-      // Lost commit race: the same (actor, request_id) may have committed
-      // concurrently. Return the prior receipt only when it exists; otherwise
-      // the mutation genuinely failed — never claim applied.
-      const prior = await this.priorReceipt(actor.endpointId, input.requestId, payloadHash);
-      if (prior) return { ...prior.receipt, replay: true };
-      throw err;
+        if (!isConstraintError(err)) throw err;
+        // Lost commit race on the receipt PK: the same (actor, request_id) may
+        // have committed concurrently. Return the prior receipt only when it
+        // exists; otherwise the mutation genuinely failed - never claim applied.
+        const prior = await this.priorReceipt(actor.endpointId, input.requestId, payloadHash);
+        if (prior) return { ...prior.receipt, replay: true };
+        throw err;
+      }
     }
-
-    // ACCESS-001-SWB-R1: an expected_revision guard that lost a race between
+    if (receipt === undefined) {
+      throw new SwitchboardError('CONFLICT', 'access change did not commit');
+    }    // ACCESS-001-SWB-R1: an expected_revision guard that lost a race between
     // our read and our batch commits nothing and writes no receipt — surface
     // that as the typed optimistic-concurrency failure it is.
     if (typeof input.expectedRevision === 'number') {
