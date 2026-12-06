@@ -9,7 +9,7 @@ import { runHousekeeping } from '../operations/housekeeping.js';
 import { routeChatGptOAuth, type ChatGptOAuthEnv } from '../auth/chatgpt-oauth.js';
 import { serveWebMcp } from '../mcp/mcp-web-handler.js';
 import type { DurableObjectState, KVNamespace } from '@cloudflare/workers-types';
-import { OAuthRecords, retireArbitraryExpiry } from '../auth/oauth-records.js';
+import { OAuthRecords, retireArbitraryExpiry, retirementFailureLog } from '../auth/oauth-records.js';
 import { rotateOAuthToken } from '../auth/oauth-refresh.js';
 
 export interface Env extends ChatGptOAuthEnv {
@@ -96,8 +96,9 @@ export class ChatGptOAuthState {
     }
     try {
       await retireArbitraryExpiry(records);
-    } catch {
-      console.warn(JSON.stringify({ event: 'switchboard.oauth.expiry_retirement_failed' }));
+    } catch (error) {
+      // Bounded classification only - never the raw failure text.
+      console.warn(retirementFailureLog(error));
       return new Response(null, { status: 503, headers: { 'Cache-Control': 'no-store' } });
     }
     const db = new D1Adapter(this.env.DB);

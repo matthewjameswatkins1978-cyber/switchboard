@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { retirementFailureLog } from '../../src/auth/oauth-records.js';
 
 // workerd confines module paths to its working directory, so the dry-run bundle
 // must stay inside the checkout (the same constraint the OAuth test hit on Linux).
@@ -105,4 +106,24 @@ it('retires the deadline stamped into records written before this deployment', a
 
   expect((await runtime.dispatchFetch(origin + '/.well-known/oauth-authorization-server')).status).toBe(200);
   expect(await stored()).toHaveLength(3);
+});
+
+// SWB-007 / Latchkey review observation: a failed retirement must stay
+// diagnosable without publishing credential-bearing record text into logs.
+it('classifies a failed retirement without leaking error text', () => {
+  const secretish = new Error('KV put failed for token:user-42:grant-7:deadbeef');
+  secretish.name = 'KVError';
+  (secretish as unknown as { code: number }).code = 10001;
+  const line = retirementFailureLog(secretish);
+  const parsed = JSON.parse(line) as Record<string, unknown>;
+  expect(parsed.event).toBe('switchboard.oauth.expiry_retirement_failed');
+  expect(parsed.error_class).toBe('KVError');
+  expect(parsed.error_code).toBe(10001);
+  expect(line).not.toContain('deadbeef');
+  expect(line).not.toContain('token:user-42');
+  // Non-Error throwables are classified by type and never stringified.
+  const thrownString = retirementFailureLog('raw secret string');
+  expect((JSON.parse(thrownString) as Record<string, unknown>).error_class).toBe('string');
+  expect(thrownString).not.toContain('raw secret');
+  expect(retirementFailureLog(undefined)).toContain('switchboard.oauth.expiry_retirement_failed');
 });

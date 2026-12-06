@@ -176,3 +176,22 @@ export async function retireArbitraryExpiry(store: OAuthRecordStore): Promise<nu
   }
   return retired;
 }
+
+/**
+ * Fixed-shape log line for a failed deadline-stamp retirement (SWB-007).
+ *
+ * The raw error text is deliberately not logged: a KV failure message can
+ * quote record names or values, and these records are credential-bearing.
+ * The earlier bare event name made a real failure undiagnosable, so this
+ * keeps a bounded classification (error class and numeric code) instead.
+ */
+export function retirementFailureLog(error: unknown): string {
+  const named = error instanceof Error ? error : undefined;
+  const rawCode: unknown = named === undefined ? undefined : (named as unknown as { code?: unknown }).code;
+  const code = typeof rawCode === 'number' ? rawCode : undefined;
+  return JSON.stringify({
+    event: 'switchboard.oauth.expiry_retirement_failed',
+    error_class: named?.name ?? typeof error,
+    error_code: code,
+  });
+}
