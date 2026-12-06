@@ -38,11 +38,21 @@ export function createSimulatedD1(): D1DatabaseLike & { raw: DatabaseSync } {
       return makeStmt(query);
     },
     async batch<T = unknown>(statements: D1PreparedStatement[]) {
-      const results: Array<{ results?: T[]; success: boolean; meta?: unknown }> = [];
-      for (const stmt of statements) {
-        results.push(await stmt.all<T>());
+      // Real D1 executes a batch as one atomic implicit transaction: either
+      // every statement commits or none does. Mirror that so adapter code
+      // and tests cannot pass with semantics production would reject.
+      rawDb.exec('BEGIN');
+      try {
+        const results: Array<{ results?: T[]; success: boolean; meta?: unknown }> = [];
+        for (const stmt of statements) {
+          results.push(await stmt.all<T>());
+        }
+        rawDb.exec('COMMIT');
+        return results;
+      } catch (err) {
+        rawDb.exec('ROLLBACK');
+        throw err;
       }
-      return results;
     },
     async exec(query: string) {
       rawDb.exec(query);

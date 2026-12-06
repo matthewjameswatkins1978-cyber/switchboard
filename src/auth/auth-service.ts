@@ -9,6 +9,10 @@ export async function sha256(text: string): Promise<string> {
   return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function isConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /UNIQUE|CONSTRAINT|already exists/i.test(msg);
+}
 /**
  * Provisioning-time invariant: the observer role is read-only by
  * definition. No credential for an observer endpoint may carry scopes
@@ -174,16 +178,26 @@ export class AuthService {
   }
 
   /**
-   * SWB-ENROL-001: machine-enroller authority. Creates a NEW agent endpoint
-   * in the enroller's own project with a client-generated credential at
-   * fixed ['read','write'] scopes, no expiry. Semantics:
+   * SWB-ENROL-001 (+ R1 repairs): machine-enroller authority. Creates a NEW
+   * agent endpoint in the enroller's own project with a client-generated
+   * credential at fixed ['read','write'] scopes, no expiry. Semantics:
    * - Existing endpoint ids are never touched or rotated (CONFLICT); the
-   *   enroller cannot impersonate or re-key an existing identity.
-   * - Idempotent replay: re-presenting the SAME token hash for an endpoint
-   *   it already enrolled succeeds with status 'replayed' (lost-response
-   *   recovery); a DIFFERENT token for an existing endpoint is CONFLICT.
-   * - Atomic: endpoint + status + credential commit in one transaction, so
-   *   concurrent starts cannot create duplicate identities or half-states.
+   *   enroller cannot impersonate or re-key an existing identity. Ids and
+   *   token hashes are globally unique, so a cross-project id collision or
+   *   a token bound elsewhere is CONFLICT, never a hijack.
+   * - Idempotent replay: re-presenting the SAME token for an identity this
+   *   enroller already enrolled succeeds with status 'replayed' ONLY when
+   *   the committed identity is an active, unexpired, non-revoked AGENT in
+   *   a non-suspended, non-retired state. Expired, revoked, suspended,
+   *   retired or role-mismatched identities are CONFLICT — replay never
+   *   resurrects anything.
+   * - Race safety: D1 commits a transaction as one atomic batch, but the
+   *   read phase runs BEFORE that batch commits, so concurrent same-key
+   *   enrolments can both pass the existence check. A constraint failure
+   *   on commit is therefore mapped deterministically: re-read the
+   *   committed state and replay only if the winner is this exact
+   *   enrolment, otherwise CONFLICT. Failed batches write nothing, so
+   *   there is no partial state and no orphan credential.
    * - The token secret never originates server-side, so no committed
    *   enrolment can orphan an unrecoverable credential.
    */
@@ -204,63 +218,117 @@ export class AuthService {
     const tokenHash = await sha256(rawToken);
     const now = Date.now();
     const scopes = ['read', 'write'];
-    let status: 'enrolled' | 'replayed' = 'enrolled';
 
-    await this.db.transaction(async (tx) => {
-      const existingEndpoint = await tx.queryFirst<{ id: string; role: string }>(
-        `SELECT id, role FROM endpoints WHERE id = ? AND project_id = ?`,
-        [endpointId, projectId]
+    // Single classification of the committed state, used both inside the
+    // transaction and (after a lost commit race) against the live tables.
+    const classify = async (
+      tx: Pick<DatabaseSession, 'queryFirst'>
+    ): Promise<'enrolled' | 'replayed'> => {
+      const endpoint = await tx.queryFirst<{ project_id: string; role: string }>(
+        `SELECT project_id, role FROM endpoints WHERE id = ?`,
+        [endpointId]
       );
 
-      if (existingEndpoint) {
-        // Replay check BEFORE any conflict: only the exact credential this
-        // enroller previously bound may re-state the enrolment.
-        const existingCred = await tx.queryFirst<{
-          endpoint_id: string;
-          project_id: string;
-          revoked: number;
-          scopes: string;
-        }>(
-          `SELECT endpoint_id, project_id, revoked, scopes FROM credentials WHERE token_hash = ?`,
+      if (!endpoint) {
+        // The token hash is globally unique: if this token is already bound
+        // to a different identity, fail closed with a typed conflict before
+        // any staged write instead of crashing the commit with a raw
+        // constraint error.
+        const cred = await tx.queryFirst<{ endpoint_id: string }>(
+          `SELECT endpoint_id FROM credentials WHERE token_hash = ?`,
           [tokenHash]
         );
-        if (
-          existingCred &&
-          existingCred.endpoint_id === endpointId &&
-          existingCred.project_id === projectId &&
-          existingCred.revoked === 0 &&
-          existingCred.scopes === JSON.stringify(scopes)
-        ) {
-          status = 'replayed';
-          return;
+        if (cred) {
+          throw new SwitchboardError(
+            'CONFLICT',
+            `Enrolment token is already bound to endpoint '${cred.endpoint_id}'; generate a fresh token`
+          );
         }
+        return 'enrolled';
+      }
+
+      if (endpoint.project_id !== projectId) {
         throw new SwitchboardError(
           'CONFLICT',
-          `Endpoint '${endpointId}' already exists in project '${projectId}'; enrolment never mutates existing identities`
+          `Endpoint id '${endpointId}' already exists in another project; ids are globally unique`
         );
       }
 
-      await tx.execute(
-        `INSERT INTO endpoints (id, project_id, name, role, created_at)
-         VALUES (?, ?, ?, 'agent', ?)`,
-        [endpointId, projectId, name, now]
+      // Replay ONLY against an active, unexpired agent identity.
+      const cred = await tx.queryFirst<{
+        endpoint_id: string;
+        project_id: string;
+        revoked: number;
+        scopes: string;
+        expires_at: number | null;
+      }>(
+        `SELECT endpoint_id, project_id, revoked, scopes, expires_at FROM credentials WHERE token_hash = ?`,
+        [tokenHash]
       );
-      await tx.execute(
-        `INSERT INTO endpoint_status
-         (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
-         VALUES (?, ?, 'available', 'Enrolled by machine enroller', 1, ?, ?, ?)`,
-        [endpointId, projectId, now, now, endpointId]
+      const statusRow = await tx.queryFirst<{ state: string }>(
+        `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+        [endpointId, projectId]
       );
-      await tx.execute(
-        `INSERT INTO credentials (token_hash, endpoint_id, project_id, scopes, expires_at, revoked, created_at)
-         VALUES (?, ?, ?, ?, NULL, 0, ?)`,
-        [tokenHash, endpointId, projectId, JSON.stringify(scopes), now]
+      const unexpired = cred != null && (cred.expires_at === null || cred.expires_at > now);
+      const activeState =
+        statusRow != null && !['suspended', 'retired'].includes(statusRow.state);
+      if (
+        cred &&
+        cred.endpoint_id === endpointId &&
+        cred.project_id === projectId &&
+        cred.revoked === 0 &&
+        unexpired &&
+        cred.scopes === JSON.stringify(scopes) &&
+        endpoint.role === 'agent' &&
+        activeState
+      ) {
+        return 'replayed';
+      }
+      throw new SwitchboardError(
+        'CONFLICT',
+        `Endpoint '${endpointId}' exists in project '${projectId}' and is not replay-eligible (revoked, expired, suspended, retired, or different credential); enrolment never mutates existing identities`
       );
-    });
+    };
+
+    let status: 'enrolled' | 'replayed';
+    try {
+      status = await this.db.transaction(async (tx) => {
+        const outcome = await classify(tx);
+        if (outcome === 'replayed') return 'replayed';
+        await tx.execute(
+          `INSERT INTO endpoints (id, project_id, name, role, created_at)
+           VALUES (?, ?, ?, 'agent', ?)`,
+          [endpointId, projectId, name, now]
+        );
+        await tx.execute(
+          `INSERT INTO endpoint_status
+           (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
+           VALUES (?, ?, 'available', 'Enrolled by machine enroller', 1, ?, ?, ?)`,
+          [endpointId, projectId, now, now, endpointId]
+        );
+        await tx.execute(
+          `INSERT INTO credentials (token_hash, endpoint_id, project_id, scopes, expires_at, revoked, created_at)
+           VALUES (?, ?, ?, ?, NULL, 0, ?)`,
+          [tokenHash, endpointId, projectId, JSON.stringify(scopes), now]
+        );
+        return 'enrolled';
+      });
+    } catch (err) {
+      // Concurrent same-key enrolment won between our read phase and our
+      // batch commit. Map against the committed state: a typed verdict from
+      // the re-read (replayed or CONFLICT) is more accurate than the raw
+      // constraint error. 'enrolled' from the re-read would mean our own
+      // batch failed while nothing exists — never claim success then.
+      if (!isConstraintError(err)) throw err;
+      const verdict = await classify(this.db);
+      if (verdict !== 'replayed') {
+        throw err;
+      }
+      status = verdict;
+    }
 
     return { endpointId, projectId, role: 'agent', scopes, status };
   }
-
   async issueToken(
     projectId: string,
     endpointId: string,
