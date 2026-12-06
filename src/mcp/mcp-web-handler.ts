@@ -12,7 +12,10 @@ export async function serveWebMcp(
   principal: AuthPrincipal,
   options?: Parameters<typeof createSwitchboardMcpServer>[2],
 ) {
-  const server = createSwitchboardMcpServer(service, principal, options);
+  const merged = { authService: undefined, ...(options ?? {}) } as Parameters<
+    typeof createSwitchboardMcpServer
+  >[2];
+  const server = createSwitchboardMcpServer(service, principal, merged);
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   await server.connect(transport);
   return transport.handleRequest(request);
@@ -32,6 +35,6 @@ export function mountWebMcpRoutes(
       throw new SwitchboardError('UNAUTHORIZED', 'Missing Authorization header for MCP');
     }
     const principal = await deps.authService.authenticate(authHeader);
-    return serveWebMcp(c.req.raw, deps.service, principal);
+    return serveWebMcp(c.req.raw, deps.service, principal, { authService: deps.authService });
   });
 }

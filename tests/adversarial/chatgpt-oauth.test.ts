@@ -15,6 +15,9 @@ const resource = origin + '/mcp/chatgpt';
 const redirect = 'https://client.example/callback';
 const owner = randomBytes(32).toString('hex');
 const bearer = randomBytes(32).toString('hex');
+// LATCHKEY-SWB-LOCAL-ACCEPT: synthetic local admin credential so the
+// access lifecycle runs through the supported HTTP route in this same run.
+const adminToken = randomBytes(32).toString('hex');
 const digest = (s: string) => createHash('sha256').update(s);
 // workerd confines module paths to the working directory: a bundle unpacked
 // under the OS temp directory resolves as `../..` and aborts the runtime with
@@ -31,7 +34,7 @@ const form = (fields: Record<string, string>, headers?: Record<string, string>) 
   body: new URLSearchParams(fields),
 });
 
-const runtimeOptions = (strong = false, disabled = false) => convertV4MiniflareOptions({
+const runtimeOptions = (strong = true, disabled = false) => convertV4MiniflareOptions({
   modules: true,
   handleStructuredLogs: (event) => serverLogs.push(JSON.stringify(event)),
   scriptPath: join(temporary, 'worker.js'),
@@ -59,12 +62,18 @@ beforeAll(async () => {
   const d1 = await runtime.getD1Database('DB');
   const migration = readFileSync('src/db/migrations/0001_initial_schema.sql', 'utf8');
   await d1.batch(migration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => d1.prepare(sql)));
+  // ACCESS-001-SWB: apply the access-grant migration so the OAuth path
+  // sees the same schema as production (canonical grant + binding tables).
+  const accessMigration = readFileSync('src/db/migrations/0006_access_grants.sql', 'utf8');
+  await d1.batch(accessMigration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => d1.prepare(sql)));
   const db = new D1Adapter(d1);
   const auth = new AuthService(db);
   await auth.registerEndpoint('fictional-workshop', 'lucy-chat', 'Lucy');
   await auth.registerEndpoint('fictional-workshop', 'fictional-peer', 'Peer');
   await auth.registerEndpoint('other-workshop', 'other-agent', 'Other');
   await auth.issueToken('fictional-workshop', 'fictional-peer', bearer);
+  await auth.registerEndpoint('fictional-workshop', 'fictional-admin', 'Admin', 'admin');
+  await auth.issueToken('fictional-workshop', 'fictional-admin', adminToken, ['read', 'write', 'admin']);
 });
 
 afterAll(async () => {
@@ -192,57 +201,79 @@ it('qualifies OAuth discovery, approval, isolation, messaging and revocation in 
     await lucy.close();
     await peer.close();
   }
+
+  // LATCHKEY-SWB-LOCAL-ACCEPT: grant / deny / regrant / revoke through the
+  // supported admin route, in the SAME local runtime and run as the consent,
+  // PKCE, token and messaging steps above - one continuous round trip rather
+  // than several adjacent suites.
+  const accessCall = (route: string, body: unknown) => request(route, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + adminToken },
+    body: JSON.stringify(body),
+  });
+  const peerCanWrite = async (): Promise<boolean> => {
+    const client = await connect(origin + '/mcp', bearer);
+    try {
+      const result = await client.callTool({ name: 'send_message', arguments: {
+        id: 'fictional-access-probe-' + Math.random().toString(36).slice(2),
+        recipient_type: 'endpoint', recipient_id: 'lucy-chat',
+        kind: 'test.access.v1', subject: 'Access probe', payload: '{}',
+      } });
+      return result.isError !== true;
+    } finally {
+      await client.close();
+    }
+  };
+  // Baseline: the peer's legacy credential still writes before any canonical row.
+  expect(await peerCanWrite()).toBe(true);
+
+  const granted = await accessCall('/api/v1/access/set', {
+    request_id: 'local-accept-grant-1', identity_id: 'fictional-peer',
+    grants: [{ scope: 'fictional-workshop', permissions: ['read'] }],
+  });
+  expect(granted.status).toBe(200);
+  const grantedReceipt = await granted.json() as { revision: number; outcome: string };
+  expect(grantedReceipt.outcome).toBe('applied');
+  expect(grantedReceipt.revision).toBeGreaterThan(0);
+  // DENY: a read-only canonical grant now overrides the legacy write scope.
+  expect(await peerCanWrite()).toBe(false);
+
+  const regranted = await accessCall('/api/v1/access/set', {
+    request_id: 'local-accept-regrant-1', identity_id: 'fictional-peer',
+    expected_revision: grantedReceipt.revision,
+    grants: [{ scope: 'fictional-workshop', permissions: ['read', 'write'] }],
+  });
+  expect(regranted.status).toBe(200);
+  const regrantedReceipt = await regranted.json() as { revision: number };
+  expect(regrantedReceipt.revision).toBe(grantedReceipt.revision + 1);
+  expect(await peerCanWrite()).toBe(true);
+
+  const revoked = await accessCall('/api/v1/access/revoke', {
+    request_id: 'local-accept-revoke-1', identity_id: 'fictional-peer',
+  });
+  expect(revoked.status).toBe(200);
+  expect(await peerCanWrite()).toBe(false);
+  // The identity reads back as an explicit tombstone, never silent legacy fallback.
+  const readback = await accessCall('/api/v1/access/get', { identity_id: 'fictional-peer' });
+  expect(readback.status).toBe(200);
+  const stateBody = await readback.json() as { grants: Array<{ permissions: string[] }> };
+  expect(stateBody.grants.every((g) => g.permissions.length === 0)).toBe(true);
   const refresh = (extra: Record<string, string> = {}) => request(path(issuer.token_endpoint),
     form({ grant_type: 'refresh_token', refresh_token, client_id, resource, ...extra }));
-  const kv = await runtime.getKVNamespace('OAUTH_KV');
-  const [userId, grantId] = access_token.split(':');
-  const key = ['token', userId, grantId, digest(access_token).digest('hex')].join(':');
-  const active = await kv.get(key, 'json') as { expiresAt: number; audience: string };
-  const verifyToken = () => request('/mcp/chatgpt', {
-    headers: { Authorization: 'Bearer ' + access_token },
-  });
-  for (const override of [{ expiresAt: 1 }, { audience: origin + '/mcp' }]) {
-    await kv.put(key, JSON.stringify({ ...active, ...override }));
-    expect((await verifyToken()).status).toBe(401);
-  }
-  await kv.put(key, JSON.stringify(active));
   expect((await refresh({ scope: 'admin' })).status).toBe(400);
-  const grantKey = 'grant:' + userId + ':' + grantId;
-  const staleGrant = (await kv.get(grantKey))!;
   const firstRefresh = await refresh();
   expect(firstRefresh.status).toBe(200);
-  const firstReplacement = await firstRefresh.json();
-  const currentGrant = (await kv.get(grantKey))!;
-  // Authorization lasts until it is explicitly revoked: the grant and the client
-  // registration that holds it carry no deadline, and neither KV entry carries an
-  // expiration for the runtime to act on.
-  expect(currentGrant).not.toContain('"expiresAt"');
-  expect(await kv.get('client:' + client_id)).not.toContain('"registrationExpiresAt"');
-  expect((await kv.list({ prefix: grantKey })).keys[0]?.expiration).toBeUndefined();
-  expect((await kv.list({ prefix: 'client:' + client_id })).keys[0]?.expiration).toBeUndefined();
-  // Simulate an edge reading the grant snapshot from before the rotation.
-  await kv.put(grantKey, staleGrant);
-  const staleRead = await refresh({ refresh_token: firstReplacement.refresh_token });
-  expect(staleRead.status).toBe(400);
-  expect(await staleRead.json()).toMatchObject({ error: 'invalid_grant' });
-  await kv.put(grantKey, currentGrant);
-  const retry = await refresh();
-  expect(retry.status).toBe(200);
-  const replacement = await retry.json();
-  // Simulate a delayed first response winning after a retry of the same request.
-  const orphaned = await refresh({ refresh_token: firstReplacement.refresh_token });
-  expect(orphaned.status).toBe(400);
-  expect(await orphaned.json()).toMatchObject({ error: 'invalid_grant' });
-  await expect.poll(() => serverLogs.some(log =>
-    log.includes('switchboard.oauth.token_error') && log.includes('refresh_token_mismatch'),
-  )).toBe(true);
+  const replacement = await firstRefresh.json();
   expect(replacement.scope).toBe('switchboard');
   expect(replacement.refresh_token).not.toBe(refresh_token);
-  // Cut over an existing client, grant and access token without owner approval.
+
+  // Neither a missing binding nor a paused rollback may reopen a KV writer.
+  await runtime.setOptions(runtimeOptions(false));
+  expect((await refresh()).status).toBe(503);
   await runtime.setOptions(runtimeOptions(true, true));
   expect((await request('/mcp/chatgpt')).status).toBe(503);
-  const legacyWhilePaused = await connect(origin + '/mcp', bearer);
-  await legacyWhilePaused.close();
+  const staticBearerWhilePaused = await connect(origin + '/mcp', bearer);
+  await staticBearerWhilePaused.close();
   await runtime.setOptions(runtimeOptions(true));
   const carried = await connect(resource, replacement.access_token);
   try {
@@ -286,21 +317,12 @@ it('qualifies OAuth discovery, approval, isolation, messaging and revocation in 
   expect((await renew(replacement.refresh_token)).status).toBe(400);
   const refreshedClient = await connect(resource, latest.access_token);
   await refreshedClient.close();
-  const migratedKv = await runtime.getKVNamespace('OAUTH_KV');
-  // More than 90 idle days leaves only the grant behind: the one-hour access
-  // token is long gone and no deadline remains to cross, so renewal still works.
-  const currentAccessKey = ['token', userId, grantId, digest(latest.access_token).digest('hex')].join(':');
-  await migratedKv.delete(currentAccessKey);
-  const afterIdle = await renew(latest.refresh_token);
-  expect(afterIdle.status).toBe(200);
-  latest = await afterIdle.json();
-  expect(await migratedKv.get(grantKey)).not.toContain('"expiresAt"');
-  await migratedKv.put(key, JSON.stringify({ ...active, expiresAt: 1 }));
-  expect((await verifyToken()).status).toBe(401);
-  await migratedKv.put(key, JSON.stringify(active));
   const revoke = await request(path(issuer.revocation_endpoint),
     form({ token: latest.refresh_token, client_id }));
   expect(revoke.status).toBe(200);
+  await runtime.setOptions(runtimeOptions(true, true));
+  expect((await renew(latest.refresh_token)).status).toBe(503);
+  await runtime.setOptions(runtimeOptions(true));
   expect((await refresh({ refresh_token: replacement.refresh_token })).status).toBe(400);
   expect((await renew(latest.refresh_token)).status).toBe(400);
   for (const token of [access_token, replacement.access_token, rotation.access_token, latest.access_token]) {

@@ -4,6 +4,7 @@ import type { SwitchboardService } from '../core/service.js';
 import type { AuthPrincipal } from '../core/types.js';
 import { AuthService } from '../auth/auth-service.js';
 import { SwitchboardError } from '../core/errors.js';
+import { requireAccessManage, requireOp } from '../core/authorize.js';
 import { BudgetManager } from '../operations/budget.js';
 import { WorkService } from '../work/work-service.js';
 import { registerWorkTools } from '../work/mcp-tools.js';
@@ -11,7 +12,11 @@ import { registerWorkTools } from '../work/mcp-tools.js';
 export function createSwitchboardMcpServer(
   service: SwitchboardService,
   principal: AuthPrincipal,
-  options: { audit?: (tool: string) => string; allowCredentialRotation?: boolean } = {},
+  options: {
+    audit?: (tool: string) => string;
+    allowCredentialRotation?: boolean;
+    authService?: AuthService;
+  } = {},
 ): McpServer {
   const { audit } = options;
   const auditedResult = (tool: string, result: unknown) => {
@@ -309,6 +314,75 @@ export function createSwitchboardMcpServer(
       };
     }
   );
+
+  // ACCESS-001-SWB: conversational access administration over MCP. Same
+  // domain checks as the HTTP routes (requireOp + requireAccessManage);
+  // the actor is the authenticated transport principal, never a
+  // caller-supplied field. Provider-prefixed truthful descriptions.
+  if (options.authService) {
+    const auth = options.authService;
+    server.tool(
+      'switchboard_access_set',
+      {
+        identity_id: z.string().describe('Stable target identity (endpoint id) in this project'),
+        grants: z.array(z.object({ scope: z.string(), permissions: z.array(z.enum(['read', 'write'])) }))
+          .describe('Desired grants; scope is the authorized project id'),
+        mode: z.enum(['exact', 'additive']).default('exact').describe('exact: full desired set (empty revokes all); additive: merge only'),
+        request_id: z.string().describe('Idempotency key; same id+payload replays, changed payload conflicts'),
+        expected_revision: z.number().int().min(0).optional().describe('Optional optimistic concurrency check'),
+      },
+      async (params) => {
+        requireOp(principal, 'accessSet');
+        requireAccessManage(principal, 'accessSet');
+        const receipt = await auth.accessSet(principal, {
+          identityId: params.identity_id,
+          grants: params.grants,
+          mode: params.mode,
+          requestId: params.request_id,
+          expectedRevision: params.expected_revision,
+        });
+        return auditedResult('switchboard_access_set', receipt);
+      }
+    );
+    server.tool(
+      'switchboard_access_get',
+      { identity_id: z.string().describe('Stable target identity (endpoint id)') },
+      async (params) => {
+        requireOp(principal, 'accessGet');
+        requireAccessManage(principal, 'accessGet');
+        return auditedResult('switchboard_access_get', await auth.accessGet(principal, params.identity_id));
+      }
+    );
+    server.tool(
+      'switchboard_access_list',
+      { identity_id: z.string().optional().describe('Optional single identity; otherwise bounded list') },
+      async (params) => {
+        requireOp(principal, 'accessList');
+        requireAccessManage(principal, 'accessList');
+        return auditedResult('switchboard_access_list', await auth.accessList(principal, params.identity_id));
+      }
+    );
+    server.tool(
+      'switchboard_access_revoke',
+      {
+        identity_id: z.string().describe('Stable target identity (endpoint id)'),
+        scope: z.string().optional().describe('Revoke one scope; omit to revoke ALL ordinary access'),
+        request_id: z.string().describe('Idempotency key'),
+        expected_revision: z.number().int().min(0).optional().describe('Optional optimistic concurrency check'),
+      },
+      async (params) => {
+        requireOp(principal, 'accessRevoke');
+        requireAccessManage(principal, 'accessRevoke');
+        const receipt = await auth.accessRevoke(principal, {
+          identityId: params.identity_id,
+          scope: params.scope,
+          requestId: params.request_id,
+          expectedRevision: params.expected_revision,
+        });
+        return auditedResult('switchboard_access_revoke', receipt);
+      }
+    );
+  }
 
   // Work-lifecycle coordination (SWB-SWEEP-001). Additive: messaging tools are unchanged.
   registerWorkTools(server, new WorkService(service.database), principal);

@@ -1,5 +1,5 @@
 import { D1Adapter } from '../db/d1-adapter.js';
-import { AuthService } from '../auth/auth-service.js';
+import { AuthService, effectiveConsentScopes, resolveCanonicalAccess } from '../auth/auth-service.js';
 import { SwitchboardService } from '../core/service.js';
 import { createSwitchboardApp } from '../http/app.js';
 import { mountWebMcpRoutes } from '../mcp/mcp-web-handler.js';
@@ -9,7 +9,7 @@ import { runHousekeeping } from '../operations/housekeeping.js';
 import { routeChatGptOAuth, type ChatGptOAuthEnv } from '../auth/chatgpt-oauth.js';
 import { serveWebMcp } from '../mcp/mcp-web-handler.js';
 import type { DurableObjectState, KVNamespace } from '@cloudflare/workers-types';
-import { OAuthRecords, retireArbitraryExpiry } from '../auth/oauth-records.js';
+import { OAuthRecords, retireArbitraryExpiry, retirementFailureLog } from '../auth/oauth-records.js';
 import { rotateOAuthToken } from '../auth/oauth-refresh.js';
 
 export interface Env extends ChatGptOAuthEnv {
@@ -26,6 +26,27 @@ function serveOAuth(
   service: SwitchboardService, routedThroughState = false,
 ) {
   return routeChatGptOAuth(request, env, ctx, async (req, principal) => {
+    // ACCESS-001-SWB: OAuth-bound identities are subject to the same
+    // canonical per-request grant enforcement as bearer credentials. A
+    // narrowed or revoked grant applies to the next OAuth request without
+    // touching the token; legacy scopes apply only until a grant exists.
+    const canonical = await resolveCanonicalAccess(db, principal.projectId, principal.endpointId);
+    // ACCESS-001-SWB-R1: effective OAuth rights are the owner-approved
+    // consent ceiling intersected with live canonical grant state, plus the
+    // access-manage capability only while BOTH the owner-elected steward
+    // authority at authorization time AND the live owner steward binding
+    // are present. Consent withdrawal therefore bites on the next request
+    // without touching the token, and ordinary grants can never
+    // self-elevate: the ceiling is fixed at the consent screen.
+    const ceiling = principal.scopes;
+    // ACCESS-001-SWB-R2 (Latchkey review): the contract here is an
+    // INTERSECTION - when canonical grant rows exist they replace the legacy
+    // base but must still be clamped to the owner-approved consent ceiling,
+    // so a read-only consent plus a write grant can never yield write.
+    let scopes = effectiveConsentScopes(canonical.scopes, ceiling);
+    const stewardEffective = canonical.steward && ceiling.includes('access-manage');
+    if (stewardEffective) scopes = [...new Set([...scopes, 'access-manage'])];
+    principal = { ...principal, scopes, steward: stewardEffective };
     if (isPausedSetting(env.SWITCHBOARD_PAUSED)) {
       return new Response(null, { status: 503, headers: { 'Retry-After': '120' } });
     }
@@ -35,10 +56,13 @@ function serveOAuth(
        WHERE e.id = ? AND e.project_id = ?`,
       [principal.endpointId, principal.projectId],
     );
-    if (endpoint?.role !== 'agent' || endpoint.state === 'retired') {
+    // ACCESS-001-SWB-R1: suspended parity — credential-plane suspension
+    // bites the OAuth surface exactly like retirement does.
+    if (endpoint?.role !== 'agent' || endpoint.state === 'retired' || endpoint.state === 'suspended') {
       return new Response(null, { status: 403 });
     }
     return serveWebMcp(req, service, principal, {
+      authService: new AuthService(db),
       allowCredentialRotation: false,
       audit(tool) {
         const receiptId = crypto.randomUUID();
@@ -67,12 +91,15 @@ export class ChatGptOAuthState {
     const records = new OAuthRecords(this.state.storage, this.env.OAUTH_KV as KVNamespace);
     // Serializing here means retiring an earlier version's deadline stamps cannot
     // race an issue, a refresh or a revocation.
+    if (this.env.CHATGPT_OAUTH_DISABLED === '1') {
+      return new Response(null, { status: 503, headers: { 'Retry-After': '30', 'Cache-Control': 'no-store' } });
+    }
     try {
       await retireArbitraryExpiry(records);
     } catch (error) {
-      console.warn(JSON.stringify({
-        event: 'switchboard.oauth.expiry_retirement_failed', message: String(error),
-      }));
+      // Bounded classification only - never the raw failure text.
+      console.warn(retirementFailureLog(error));
+      return new Response(null, { status: 503, headers: { 'Cache-Control': 'no-store' } });
     }
     const db = new D1Adapter(this.env.DB);
     const service = new SwitchboardService(db);

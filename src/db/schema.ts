@@ -249,6 +249,45 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_work_events_operation
   ON work_events(project_id, operation_id);
 CREATE INDEX IF NOT EXISTS idx_work_events_work
   ON work_events(project_id, work_id, seq);
+
+-- ACCESS-001-SWB: canonical durable permission state per (project, identity).
+-- When rows exist for an identity they override legacy credential scopes at
+-- every authentication (bearer AND OAuth); no cache sits in front of them.
+CREATE TABLE IF NOT EXISTS access_grants (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  endpoint_id TEXT NOT NULL REFERENCES endpoints(id) ON DELETE CASCADE,
+  scope TEXT NOT NULL,
+  permissions TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT NOT NULL,
+  PRIMARY KEY (project_id, endpoint_id, scope)
+);
+
+-- ACCESS-001-SWB: idempotency receipts for access-management operations.
+-- ACCESS-001-SWB: owner consent binding for steward authority. The owner
+-- (admin credential) records explicit consent for a designated steward
+-- identity; without a row here an identity is never a steward, no matter
+-- what its token scopes claim. Consent is idempotent per request_id.
+CREATE TABLE IF NOT EXISTS access_bindings (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  endpoint_id TEXT NOT NULL REFERENCES endpoints(id) ON DELETE CASCADE,
+  consent_status TEXT NOT NULL,
+  consented_by TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, endpoint_id)
+);
+
+CREATE TABLE IF NOT EXISTS access_receipts (
+  actor_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  receipt TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (actor_id, request_id)
+);
 `;
 
 export async function initializeSchema(db: DatabaseSession): Promise<void> {

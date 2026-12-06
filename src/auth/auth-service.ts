@@ -9,6 +9,10 @@ export async function sha256(text: string): Promise<string> {
   return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function isConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /UNIQUE|CONSTRAINT|already exists/i.test(msg);
+}
 /**
  * Provisioning-time invariant: the observer role is read-only by
  * definition. No credential for an observer endpoint may carry scopes
@@ -23,6 +27,52 @@ function assertScopesAllowedForRole(role: string, scopes: string[]): void {
       `Role 'observer' is read-only; scopes beyond 'read' cannot be issued`
     );
   }
+}
+
+/**
+ * ACCESS-001-SWB: standalone effective-access resolver used by BOTH binding
+ * paths — the bearer credential path (authenticate) and the OAuth path
+ * (worker serveOAuth) — so canonical grants and steward consent are enforced
+ * per request no matter how the caller authenticated. Returns null scopes
+ * when no canonical grant rows exist (legacy credential scopes govern).
+ */
+export async function resolveCanonicalAccess(
+  db: DatabaseSession,
+  projectId: string,
+  endpointId: string,
+): Promise<{ scopes: string[] | null; steward: boolean }> {
+  const grantRows = await db.query<{ scope: string; permissions: string }>(
+    `SELECT scope, permissions FROM access_grants WHERE project_id = ? AND endpoint_id = ?`,
+    [projectId, endpointId]
+  );
+  let scopes: string[] | null = null;
+  if (grantRows.length) {
+    const union = new Set<string>();
+    for (const row of grantRows) {
+      let perms: string[] = [];
+      try { perms = JSON.parse(row.permissions); } catch { perms = []; }
+      for (const p of perms) if (p === 'read' || p === 'write') union.add(p);
+    }
+    scopes = [...union].sort();
+  }
+  const binding = await db.queryFirst<{ consent_status: string }>(
+    `SELECT consent_status FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
+    [projectId, endpointId]
+  );
+  return { scopes, steward: binding?.consent_status === 'consented' };
+}
+
+/**
+ * ACCESS-001-SWB-R2 (Latchkey review): effective OAuth rights are the
+ * owner-approved consent ceiling intersected with live canonical grant
+ * state. With no canonical rows the legacy base is the credential's own
+ * ordinary read/write subset (already within the ceiling); with canonical
+ * rows they govern but can never widen past the ceiling, so a read-only
+ * consent plus a write grant can never yield write.
+ */
+export function effectiveConsentScopes(canonicalScopes: string[] | null, ceiling: string[]): string[] {
+  const base = canonicalScopes ?? ceiling.filter((s) => s === 'read' || s === 'write');
+  return base.filter((s) => ceiling.includes(s));
 }
 
 export class AuthService {
@@ -84,18 +134,44 @@ export class AuthService {
       throw new SwitchboardError('UNAUTHORIZED', 'Endpoint has been retired');
     }
 
+    // ACCESS-001-SWB: when canonical per-identity grant rows exist they are
+    // the authoritative effective permission state for EVERY binding type;
+    // legacy credential scopes remain valid only until a grant is written,
+    // so a narrowed or revoked grant can never be bypassed by an old token.
+    const canonicalScopes = await this.resolveEffectiveScopes(row.project_id, row.endpoint_id);
     let scopes: string[] = [];
     try {
       scopes = JSON.parse(row.scopes);
     } catch {
       scopes = row.scopes.split(',').map((s) => s.trim()).filter(Boolean);
     }
+    if (canonicalScopes !== null) {
+      // ACCESS-001-SWB-R2 (Latchkey review): canonical grants are the
+      // authoritative effective state but can never widen past the
+      // provisioning-time role invariant - a stale write grant row must
+      // not make an observer identity able to send. Role widening stays
+      // an explicit owner action.
+      scopes = row.role === 'observer'
+        ? canonicalScopes.filter((s) => s === 'read')
+        : canonicalScopes;
+    }
+
+    // ACCESS-001-SWB: steward authority is a persisted OWNER-CONSENTED
+    // binding (access_bindings), never a token claim. It only takes effect
+    // when the consented identity also presents a credential carrying the
+    // access-manage capability; ordinary agents cannot self-elevate.
+    const stewardBinding = await this.db.queryFirst<{ consent_status: string }>(
+      `SELECT consent_status FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
+      [row.project_id, row.endpoint_id]
+    );
+    const steward = stewardBinding?.consent_status === 'consented';
 
     return {
       endpointId: row.endpoint_id,
       projectId: row.project_id,
       scopes,
       role: row.role ?? 'agent',
+      steward,
     };
   }
 
@@ -147,8 +223,23 @@ export class AuthService {
     projectId: string,
     endpointId: string,
     name: string,
-    role: EndpointRole = 'agent'
+    role: EndpointRole = 'agent',
+    opts: { createOnly?: boolean } = {}
   ): Promise<void> {
+    // ACCESS-001-SWB: create-only registration never overwrites or
+    // resurrects an existing identity; collisions are typed errors.
+    if (opts.createOnly) {
+      const existing = await this.db.queryFirst<{ project_id: string }>(
+        `SELECT project_id FROM endpoints WHERE id = ?`,
+        [endpointId]
+      );
+      if (existing) {
+        throw new SwitchboardError(
+          existing.project_id === projectId ? 'CONFLICT' : 'CONFLICT',
+          `Endpoint '${endpointId}' already exists in project '${existing.project_id}'; create-only registration never overwrites existing identities`
+        );
+      }
+    }
     const now = Date.now();
     await this.db.transaction(async (tx) => {
       // Ensure project exists
@@ -156,13 +247,26 @@ export class AuthService {
         `INSERT OR IGNORE INTO projects (id, name, created_at) VALUES (?, ?, ?)`,
         [projectId, projectId, now]
       );
-      // Insert endpoint
-      await tx.execute(
+      // Insert endpoint. ACCESS-001-SWB-R1: for create-only registration the
+      // collision is enforced AT THE INSERT, not only in the pre-read above —
+      // a concurrent same-id registration that wins the insert can never be
+      // overwritten by a loser that passed the earlier existence check.
+      const inserted = await tx.execute(
         `INSERT INTO endpoints (id, project_id, name, role, created_at)
          VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, role = excluded.role`,
+         ON CONFLICT(id) DO ${opts.createOnly ? 'NOTHING' : 'UPDATE SET name = excluded.name, role = excluded.role'}`,
         [endpointId, projectId, name, role, now]
       );
+      if (opts.createOnly && (inserted.changes ?? 0) === 0) {
+        const existing = await tx.queryFirst<{ project_id: string }>(
+          `SELECT project_id FROM endpoints WHERE id = ?`,
+          [endpointId]
+        );
+        throw new SwitchboardError(
+          'CONFLICT',
+          `Endpoint '${endpointId}' already exists in project '${existing?.project_id ?? 'unknown'}'; create-only registration never overwrites existing identities`
+        );
+      }
       // Initialize default status
       await tx.execute(
         `INSERT OR IGNORE INTO endpoint_status
@@ -173,6 +277,166 @@ export class AuthService {
     });
   }
 
+  /**
+   * SWB-ENROL-001 (+ R1 repairs): machine-enroller authority. Creates a NEW
+   * agent endpoint in the enroller's own project with a client-generated
+   * credential at fixed ['read','write'] scopes, no expiry. Semantics:
+   * - Existing endpoint ids are never touched or rotated (CONFLICT); the
+   *   enroller cannot impersonate or re-key an existing identity. Ids and
+   *   token hashes are globally unique, so a cross-project id collision or
+   *   a token bound elsewhere is CONFLICT, never a hijack.
+   * - Idempotent replay: re-presenting the SAME token for an identity this
+   *   enroller already enrolled succeeds with status 'replayed' ONLY when
+   *   the committed identity is an active, unexpired, non-revoked AGENT in
+   *   a non-suspended, non-retired state. Expired, revoked, suspended,
+   *   retired or role-mismatched identities are CONFLICT — replay never
+   *   resurrects anything.
+   * - Race safety: D1 commits a transaction as one atomic batch, but the
+   *   read phase runs BEFORE that batch commits, so concurrent same-key
+   *   enrolments can both pass the existence check. A constraint failure
+   *   on commit is therefore mapped deterministically: re-read the
+   *   committed state and replay only if the winner is this exact
+   *   enrolment, otherwise CONFLICT. Failed batches write nothing, so
+   *   there is no partial state and no orphan credential.
+   * - The token secret never originates server-side, so no committed
+   *   enrolment can orphan an unrecoverable credential.
+   */
+  async enrollEndpoint(
+    projectId: string,
+    endpointId: string,
+    name: string,
+    rawToken: string
+  ): Promise<{ endpointId: string; projectId: string; role: 'agent'; scopes: string[]; status: 'enrolled' | 'replayed' }> {
+    // Pi endpoint namespace (SWB-ENROL-001): the enroller may only mint
+    // identities under the reserved 'pi-' prefix in its own project.
+    if (!/^pi-[a-zA-Z0-9_\-.:]+$/.test(endpointId)) {
+      throw new SwitchboardError(
+        'INVALID_INPUT',
+        `Endpoint id '${endpointId}' is outside the 'pi-' enrolment namespace`
+      );
+    }
+    const tokenHash = await sha256(rawToken);
+    const now = Date.now();
+    const scopes = ['read', 'write'];
+
+    // Single classification of the committed state, used both inside the
+    // transaction and (after a lost commit race) against the live tables.
+    const classify = async (
+      tx: Pick<DatabaseSession, 'queryFirst'>
+    ): Promise<'enrolled' | 'replayed'> => {
+      const endpoint = await tx.queryFirst<{ project_id: string; role: string }>(
+        `SELECT project_id, role FROM endpoints WHERE id = ?`,
+        [endpointId]
+      );
+
+      if (!endpoint) {
+        // The token hash is globally unique: if this token is already bound
+        // to a different identity, fail closed with a typed conflict before
+        // any staged write instead of crashing the commit with a raw
+        // constraint error.
+        const cred = await tx.queryFirst<{ endpoint_id: string }>(
+          `SELECT endpoint_id FROM credentials WHERE token_hash = ?`,
+          [tokenHash]
+        );
+        if (cred) {
+          throw new SwitchboardError(
+            'CONFLICT',
+            `Enrolment token is already bound to endpoint '${cred.endpoint_id}'; generate a fresh token`
+          );
+        }
+        return 'enrolled';
+      }
+
+      if (endpoint.project_id !== projectId) {
+        throw new SwitchboardError(
+          'CONFLICT',
+          `Endpoint id '${endpointId}' already exists in another project; ids are globally unique`
+        );
+      }
+
+      // Replay ONLY against an active, unexpired agent identity.
+      const cred = await tx.queryFirst<{
+        endpoint_id: string;
+        project_id: string;
+        revoked: number;
+        scopes: string;
+        expires_at: number | null;
+      }>(
+        `SELECT endpoint_id, project_id, revoked, scopes, expires_at FROM credentials WHERE token_hash = ?`,
+        [tokenHash]
+      );
+      const statusRow = await tx.queryFirst<{ state: string }>(
+        `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+        [endpointId, projectId]
+      );
+      const unexpired = cred != null && (cred.expires_at === null || cred.expires_at > now);
+      const activeState =
+        statusRow != null && !['suspended', 'retired'].includes(statusRow.state);
+      if (
+        cred &&
+        cred.endpoint_id === endpointId &&
+        cred.project_id === projectId &&
+        cred.revoked === 0 &&
+        unexpired &&
+        cred.scopes === JSON.stringify(scopes) &&
+        endpoint.role === 'agent' &&
+        activeState
+      ) {
+        return 'replayed';
+      }
+      throw new SwitchboardError(
+        'CONFLICT',
+        `Endpoint '${endpointId}' exists in project '${projectId}' and is not replay-eligible (revoked, expired, suspended, retired, or different credential); enrolment never mutates existing identities`
+      );
+    };
+
+    let status: 'enrolled' | 'replayed';
+    try {
+      status = await this.db.transaction(async (tx) => {
+        const outcome = await classify(tx);
+        if (outcome === 'replayed') return 'replayed';
+        await tx.execute(
+          `INSERT INTO endpoints (id, project_id, name, role, created_at)
+           VALUES (?, ?, ?, 'agent', ?)`,
+          [endpointId, projectId, name, now]
+        );
+        await tx.execute(
+          `INSERT INTO endpoint_status
+           (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
+           VALUES (?, ?, 'available', 'Enrolled by machine enroller', 1, ?, ?, ?)`,
+          [endpointId, projectId, now, now, endpointId]
+        );
+        await tx.execute(
+          `INSERT INTO credentials (token_hash, endpoint_id, project_id, scopes, expires_at, revoked, created_at)
+           VALUES (?, ?, ?, ?, NULL, 0, ?)`,
+          [tokenHash, endpointId, projectId, JSON.stringify(scopes), now]
+        );
+        // ACCESS-001-SWB: enrolment seeds the canonical grant record for the
+        // freshly minted identity so access management has a stable starting
+        // state. Replay never touches grants (never resurrects).
+        await tx.execute(
+          `INSERT INTO access_grants (project_id, endpoint_id, scope, permissions, revision, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, 1, ?, 'enrolment')`,
+          [projectId, endpointId, projectId, JSON.stringify(scopes), now]
+        );
+        return 'enrolled';
+      });
+    } catch (err) {
+      // Concurrent same-key enrolment won between our read phase and our
+      // batch commit. Map against the committed state: a typed verdict from
+      // the re-read (replayed or CONFLICT) is more accurate than the raw
+      // constraint error. 'enrolled' from the re-read would mean our own
+      // batch failed while nothing exists — never claim success then.
+      if (!isConstraintError(err)) throw err;
+      const verdict = await classify(this.db);
+      if (verdict !== 'replayed') {
+        throw err;
+      }
+      status = verdict;
+    }
+
+    return { endpointId, projectId, role: 'agent', scopes, status };
+  }
   async issueToken(
     projectId: string,
     endpointId: string,
@@ -409,5 +673,740 @@ export class AuthService {
     });
 
     return { endpointId, status: 'rotated', gracePeriodMs };
+  }
+
+  /**
+   * ACCESS-001-SWB: owner consent for steward authority. Only an admin-role
+   * credential may record consent; the target must be a non-admin identity.
+   * Idempotent per request_id; recorded consent never lapses silently and
+   * can be withdrawn with clearStewardConsent.
+   */
+  async approveStewardConsent(
+    actor: AuthPrincipal,
+    input: { identityId: string; requestId: string },
+  ): Promise<Record<string, unknown>> {
+    if (actor.role !== 'admin' || !actor.scopes.includes('admin')) {
+      throw new SwitchboardError('FORBIDDEN', 'Steward consent requires an admin credential');
+    }
+    if (!input.requestId || input.requestId.length > 128) {
+      throw new SwitchboardError('INVALID_INPUT', 'request_id is required (max 128 chars)');
+    }
+    const target = await this.db.queryFirst<{ role: string }>(
+      `SELECT role FROM endpoints WHERE id = ? AND project_id = ?`,
+      [input.identityId, actor.projectId]
+    );
+    if (!target) {
+      throw new SwitchboardError('NOT_FOUND', `Identity '${input.identityId}' not found in project`);
+    }
+    if (target.role === 'admin') {
+      throw new SwitchboardError('FORBIDDEN', 'Steward consent cannot be granted to an administrator identity');
+    }
+    await this.db.execute(
+      `INSERT INTO access_bindings (project_id, endpoint_id, consent_status, consented_by, request_id, created_at)
+      VALUES (?, ?, 'consented', ?, ?, ?)
+      ON CONFLICT(project_id, endpoint_id) DO UPDATE SET consent_status = 'consented', consented_by = excluded.consented_by, request_id = excluded.request_id, created_at = excluded.created_at`,
+      [actor.projectId, input.identityId, actor.endpointId, input.requestId, Date.now()]
+    );
+    return {
+      identity_id: input.identityId,
+      consent_status: 'consented',
+      consented_by: actor.endpointId,
+      request_id: input.requestId,
+      note: 'Steward authority activates only when this identity authenticates with an access-manage-capable credential',
+    };
+  }
+
+  /** Withdraw a steward binding; takes effect on the identity's next authentication. */
+  async clearStewardConsent(actor: AuthPrincipal, identityId: string): Promise<Record<string, unknown>> {
+    if (actor.role !== 'admin' || !actor.scopes.includes('admin')) {
+      throw new SwitchboardError('FORBIDDEN', 'Steward consent withdrawal requires an admin credential');
+    }
+    await this.db.execute(
+      `DELETE FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
+      [actor.projectId, identityId]
+    );
+    return { identity_id: identityId, consent_status: 'withdrawn' };
+  }
+
+  // =========================================================================
+  // ACCESS-001-SWB: canonical per-identity access management.
+  //
+  // The serving provider (this Switchboard project) is the truth for
+  // effective access. access_grants rows, when present, override legacy
+  // credential scopes at every authentication for bearer AND OAuth bindings
+  // (see authenticate()); revocation therefore applies on the next request
+  // without touching token plaintext, message history or identity.
+  //
+  // Every operation: authenticates the ACTOR from the transport (never a
+  // caller-supplied actor field), requires the access-manage scope AND
+  // owner/steward authority (requireAccessManage at the transport layer),
+  // denies before mutation, records an idempotency receipt keyed by
+  // (actor, request_id), verifies the committed state by readback, and
+  // returns a truthful receipt. No token material or hash is ever returned.
+  // =========================================================================
+
+  /**
+   * Authoritative effective ordinary scopes for an identity in a project.
+   * Returns null when no canonical grant rows exist (legacy credential
+   * scopes govern); otherwise returns the union of grant permissions,
+   * restricted to the ordinary read/write vocabulary.
+   */
+  async resolveEffectiveScopes(projectId: string, endpointId: string): Promise<string[] | null> {
+    // ACCESS-001-SWB-R2 (Latchkey review): single source of truth - this
+    // method and the exported resolveCanonicalAccess() implemented the same
+    // union twice and could drift silently. Both now share one resolver.
+    return (await resolveCanonicalAccess(this.db, projectId, endpointId)).scopes;
+  }
+
+  /** Current canonical state for one identity: grants, revision, binding. */
+  private async readAccessState(projectId: string, endpointId: string) {
+    return this.readAccessStateOf(this.db, projectId, endpointId);
+  }
+
+  /** ACCESS-001-SWB-R2: readAccessState against an explicit session (tx) handle. */
+  private async readAccessStateOf(session: DatabaseSession, projectId: string, endpointId: string) {
+    const endpoint = await session.queryFirst<{ role: string; name: string }>(
+      `SELECT role, name FROM endpoints WHERE id = ? AND project_id = ?`,
+      [endpointId, projectId]
+    );
+    const grants = await session.query<{ scope: string; permissions: string; revision: number; updated_at: number }>(
+      `SELECT scope, permissions, revision, updated_at FROM access_grants
+       WHERE project_id = ? AND endpoint_id = ? ORDER BY scope`,
+      [projectId, endpointId]
+    );
+    const revision = grants.reduce((max, r) => Math.max(max, r.revision), 0);
+    const binding = await session.queryFirst<{ cred: number; state: string | null; consent: string | null }>(
+      `SELECT
+         (SELECT COUNT(*) FROM credentials WHERE endpoint_id = ? AND project_id = ? AND revoked = 0) AS cred,
+         (SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?) AS state,
+         (SELECT consent_status FROM access_bindings WHERE endpoint_id = ? AND project_id = ?) AS consent`,
+      [endpointId, projectId, endpointId, projectId, endpointId, projectId]
+    );
+    const parsedGrants = grants.map((g) => {
+      let perms: string[] = [];
+      try { perms = JSON.parse(g.permissions); } catch { perms = []; }
+      return { scope: g.scope, permissions: perms, revision: g.revision, updatedAt: g.updated_at };
+    });
+    return {
+      endpoint: endpoint ?? null,
+      grants: parsedGrants,
+      revision,
+      bindingStatus: !endpoint ? 'unbound' : (binding?.cred ?? 0) > 0 ? 'bound' : 'credential-missing',
+      lifecycleState: binding?.state ?? null,
+      stewardConsent: binding?.consent ?? null,
+    };
+  }
+
+  /** Union of active legacy credential scopes for one identity. */
+  private async legacyEffectiveScopes(projectId: string, endpointId: string): Promise<string[]> {
+    const credRows = await this.db.query<{ scopes: string }>(
+      `SELECT scopes FROM credentials WHERE endpoint_id = ? AND project_id = ? AND revoked = 0
+       AND (expires_at IS NULL OR expires_at > ?)`,
+      [endpointId, projectId, Date.now()]
+    );
+    const union = new Set<string>();
+    for (const row of credRows) {
+      try { for (const s of JSON.parse(row.scopes)) if (s === 'read' || s === 'write') union.add(s); } catch { /* unparseable legacy scope payload */ }
+    }
+    return [...union].sort();
+  }
+
+  /**
+   * Idempotency: return the prior receipt for (actor, requestId) when the
+   * payload is unchanged; typed CONFLICT when the same request_id is reused
+   * with a different payload. Returns null when no prior receipt exists.
+   */
+  private async priorReceipt(actorId: string, requestId: string, payloadHash: string): Promise<{ replayed: boolean; receipt: Record<string, unknown> } | null> {
+    const row = await this.db.queryFirst<{ payload_hash: string; receipt: string }>(
+      `SELECT payload_hash, receipt FROM access_receipts WHERE actor_id = ? AND request_id = ?`,
+      [actorId, requestId]
+    );
+    if (!row) return null;
+    if (row.payload_hash !== payloadHash) {
+      throw new SwitchboardError(
+        'CONFLICT',
+        `request_id '${requestId}' was already used with a different payload; use a fresh request_id`,
+      );
+    }
+    let receipt: Record<string, unknown>;
+    try { receipt = JSON.parse(row.receipt); } catch { receipt = { raw: row.receipt }; }
+    return { replayed: true, receipt };
+  }
+
+
+  /**
+   * Shared mutation core for access_set and access_revoke. Validates the
+   * target and actor authority semantics, reconciles desired state, commits
+   * atomically with the receipt, then verifies by readback. Returns a
+   * truthful receipt; never claims success on a failed commit.
+   */
+  private async applyAccessChange(
+    actor: AuthPrincipal,
+    op: 'access_set' | 'access_revoke',
+    input: {
+      identityId: string;
+      grants?: Array<{ scope: string; permissions: string[] }>;
+      mode?: 'exact' | 'additive';
+      scope?: string;
+      requestId: string;
+      expectedRevision?: number;
+    },
+  ): Promise<Record<string, unknown>> {
+    if (!input.requestId || typeof input.requestId !== 'string' || input.requestId.length > 128) {
+      throw new SwitchboardError('INVALID_INPUT', 'request_id is required (max 128 chars)');
+    }
+    if (!input.identityId || typeof input.identityId !== 'string') {
+      throw new SwitchboardError('INVALID_INPUT', 'identity_id is required');
+    }
+    const projectId = actor.projectId;
+
+    // Canonical payload hash for idempotency: normalized operation + inputs.
+    const canonical = JSON.stringify({
+      op,
+      identityId: input.identityId,
+      grants: input.grants ?? null,
+      mode: input.mode ?? null,
+      scope: input.scope ?? null,
+    });
+    const payloadHash = await sha256(canonical);
+
+    const replayed = await this.priorReceipt(actor.endpointId, input.requestId, payloadHash);
+    if (replayed) {
+      return { ...replayed.receipt, replay: true };
+    }
+
+    const state = await this.readAccessState(projectId, input.identityId);
+
+    // Pending binding: unknown identity. Pending is never called working;
+    // the receipt is truthful and no grant row is created.
+    if (!state.endpoint) {
+      return {
+        request_id: input.requestId,
+        identity_id: input.identityId,
+        provider: 'switchboard',
+        actor_id: actor.endpointId,
+        before: null,
+        after: null,
+        revision: 0,
+        outcome: 'pending_binding',
+        effective_verified: false,
+        binding_status: 'unbound',
+        next_action: 'Provision the identity through supported enrolment or admin registration, then re-apply the grant',
+      };
+    }
+
+    // Role management is a separate explicit owner action: access management
+    // never modifies administrator identities, so the last admin cannot be
+    // degraded through ordinary grant changes.
+    if (state.endpoint.role === 'admin') {
+      return {
+        request_id: input.requestId,
+        identity_id: input.identityId,
+        provider: 'switchboard',
+        actor_id: actor.endpointId,
+        before: null,
+        after: null,
+        revision: state.revision,
+        outcome: 'denied',
+        effective_verified: false,
+        binding_status: state.bindingStatus,
+        next_action: 'Administrator role management requires an explicit owner action, not access management',
+      };
+    }
+
+    // Optimistic concurrency (optional): compare against the current revision.
+    if (
+      typeof input.expectedRevision === 'number' &&
+      input.expectedRevision !== state.revision
+    ) {
+      throw new SwitchboardError(
+        'CONFLICT',
+        `expected_revision ${input.expectedRevision} does not match current revision ${state.revision}`,
+      );
+    }
+
+    // Reconcile desired state. Exact mode states the full desired grant set
+    // for the identity (empty array revokes all ordinary access); additive
+    // merges permissions and can never remove. Scope normalization: for
+    // Switchboard the grant scope IS the authorized project id, and the
+    // operator may only target its own authorized scope.
+    const normalizedGrants = (input.grants ?? []).map((g) => {
+      const perms = [...new Set(g.permissions)].sort();
+      if (!perms.length || perms.some((p) => p !== 'read' && p !== 'write')) {
+        throw new SwitchboardError(
+          'INVALID_INPUT',
+          'permissions must be a non-empty subset of ["read","write"]',
+        );
+      }
+      if (g.scope !== projectId) {
+        throw new SwitchboardError(
+          'FORBIDDEN',
+          `Grant scope '${g.scope}' is outside the operator's authorized scope '${projectId}'`,
+        );
+      }
+      return { scope: g.scope, permissions: perms };
+    });
+
+    const now = Date.now();
+
+    // Reconcile the request against a SUPPLIED snapshot rather than the
+    // pre-transaction read. Every CAS retry passes the snapshot it is about to
+    // guard, so the grants written and the receipt's before/after can never
+    // describe a view older than the one the batch commits against - a retry
+    // reusing a stale reconciliation could otherwise overwrite permissions a
+    // concurrent additive request had just committed.
+    const reconcile = async (
+      snapshot: { grants: Array<{ scope: string; permissions: string[] }> },
+    ): Promise<Array<{ scope: string; permissions: string[] }>> => {
+      let wanted: Array<{ scope: string; permissions: string[] }>;
+      if (op === 'access_revoke') {
+        // Revoke selected scopes with exact desired remaining set semantics:
+        // a scope argument removes that one grant; no scope argument removes
+        // ALL ordinary grants for the identity.
+        const scopeArg = input.scope ?? null;
+        if (scopeArg !== null && scopeArg !== projectId) {
+          throw new SwitchboardError(
+            'FORBIDDEN',
+            `Revoke scope '${scopeArg}' is outside the operator's authorized scope '${projectId}'`,
+          );
+        }
+        wanted = snapshot.grants
+          .filter((g) => (scopeArg === null ? true : g.scope === scopeArg))
+          .map((g) => ({ scope: g.scope, permissions: [] as string[] }))
+          .concat(scopeArg !== null && !snapshot.grants.some((g) => g.scope === scopeArg)
+            ? [{ scope: scopeArg, permissions: [] as string[] }]
+            : []);
+        // ACCESS-001-SWB-R1: a revoke on a legacy identity (no canonical rows
+        // yet) or a revoke that empties the grant set must still persist a
+        // canonical tombstone, otherwise the absent rows silently fall back to
+        // legacy credential scopes and the revoked identity keeps its access.
+        if (wanted.length === 0) {
+          wanted.push({ scope: projectId, permissions: [] });
+        }
+        return wanted;
+      }
+      if ((input.mode ?? 'exact') === 'additive') {
+        wanted = snapshot.grants.map((g) => ({ scope: g.scope, permissions: [...g.permissions] }));
+        // ACCESS-001-SWB-R1: additive migration of a legacy identity preserves
+        // the legacy read/write permissions it already exercises; the merge
+        // below can only widen from there, never silently narrow.
+        if (wanted.length === 0) {
+          const legacy = await this.legacyEffectiveScopes(projectId, input.identityId);
+          if (legacy.length) wanted.push({ scope: projectId, permissions: [...legacy] });
+        }
+        for (const g of normalizedGrants) {
+          const existing = wanted.find((d) => d.scope === g.scope);
+          if (existing) {
+            existing.permissions = [...new Set([...existing.permissions, ...g.permissions])].sort();
+          } else {
+            wanted.push({ scope: g.scope, permissions: [...g.permissions] });
+          }
+        }
+        return wanted;
+      }
+      // Exact mode: zero-permission tombstone rows preserve the canonical
+      // state for removed scopes, so revocation can never silently fall
+      // back to legacy credential scopes.
+      wanted = [...normalizedGrants];
+      for (const g of snapshot.grants) {
+        if (!wanted.some((d) => d.scope === g.scope)) {
+          wanted.push({ scope: g.scope, permissions: [] });
+        }
+      }
+      // ACCESS-001-SWB-R1: an exact empty set on a legacy identity must
+      // persist a canonical tombstone, or legacy credential scopes survive.
+      if (wanted.length === 0) {
+        wanted.push({ scope: projectId, permissions: [] });
+      }
+      return wanted;
+    };
+    // Commit grants + revision + receipt atomically. On D1 the transaction
+    // commits as one batch; a constraint failure maps against committed
+    // state exactly like enrolment (a same-payload winner means replay).
+    //
+    // ACCESS-001-SWB-R1: the mutation is a single INSERT..SELECT..FROM(VALUES)
+    // statement, so the per-identity revision is computed BY THE DATABASE at
+    // batch execution time (MAX(revision)+1 over the same atomic batch).
+    // Concurrent distinct request_ids therefore serialize into distinct
+    // revisions instead of each computing the same nextRevision from a
+    // pre-read and overwriting each other. When expected_revision is supplied
+    // the same guard conditions BOTH the mutation and the receipt, so a stale
+    // optimistic check commits nothing at all; the post-commit receipt probe
+    // turns that into a typed CONFLICT.
+    // Each row upsert computes its revision AT EXECUTION TIME from the
+    // committed MAX(revision), so concurrent distinct request_ids serialize
+    // into distinct monotonic revisions even inside one transaction.
+    const grantSql =
+      `INSERT INTO access_grants (project_id, endpoint_id, scope, permissions, revision, updated_at, updated_by)
+       VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(revision), 0) FROM access_grants WHERE project_id = ? AND endpoint_id = ?) + 1, ?, ?)
+       ON CONFLICT(project_id, endpoint_id, scope)
+       DO UPDATE SET permissions = excluded.permissions,
+                     revision = (SELECT COALESCE(MAX(revision), 0) FROM access_grants
+                                 WHERE project_id = excluded.project_id AND endpoint_id = excluded.endpoint_id) + 1,
+                     updated_at = excluded.updated_at, updated_by = excluded.updated_by`;
+    const grantParamsFor = (d: { scope: string; permissions: string[] }): unknown[] => [
+      projectId, input.identityId, d.scope, JSON.stringify(d.permissions),
+      projectId, input.identityId, now, actor.endpointId,
+    ];
+
+    // ACCESS-001-SWB-R1: the expected_revision guard is checked FIRST in the
+    // transaction (before any grant upsert can bump the revision); the
+    // receipt insert itself is then unconditional inside the same tx.
+    // ACCESS-001-SWB-D1-FINAL: a transaction is NOT a serialized session on
+    // D1. D1TransactionSession.transaction() is fn(this) and query() executes
+    // immediately against COMMITTED state while writes queue for one batch, so
+    // reading the revision "inside" the transaction proved nothing about the
+    // state the batch would commit against, and under concurrent HTTP bearer
+    // writes two requests could both pass the guard and both name the same
+    // receipt revision. The guard therefore has to live INSIDE the batch: the
+    // receipt INSERT runs FIRST and CAS-compares the observed revision against
+    // the MAX(revision) seen at batch execution. access_receipts.receipt is
+    // NOT NULL, so a mismatch inserts NULL and aborts the whole native batch
+    // (D1 aborts the sequence, SQLite rolls back its savepoint) before any
+    // grant row can move. A duplicate request_id aborts the same way on the
+    // receipt PK, so a lost duplicate writes nothing and replays its receipt.
+    const casReceiptSql =
+      `INSERT INTO access_receipts (actor_id, request_id, operation, payload_hash, receipt, created_at)
+       VALUES (?, ?, ?, ?, CASE
+               WHEN (SELECT COALESCE(MAX(revision), 0) FROM access_grants
+                      WHERE project_id = ? AND endpoint_id = ?) = ?
+               THEN ? ELSE NULL END, ?)`;
+    // The two aborts are both constraint failures, so classify before the
+    // generic constraint branch: a NOT NULL hit is a lost CAS, not a duplicate.
+    const casAbort = (err: unknown): boolean =>
+      /NOT NULL constraint failed: access_receipts\.receipt/i.test(
+        err instanceof Error ? err.message : String(err));
+    const maxAttempts = 4;
+    let receipt: Record<string, unknown> | undefined;
+    for (let attempt = 1; receipt === undefined; attempt += 1) {
+      // Fresh snapshot every attempt: a CAS abort means another writer
+      // committed between our read and our batch, and nothing of ours landed,
+      // so the only correct move is to recompute from committed state rather
+      // than widen the transaction.
+      const txState = await this.readAccessState(projectId, input.identityId);
+      // A replay of a request that already committed returns its ORIGINAL
+      // receipt, even when a later change has since moved the revision:
+      // the durable duplicate is the truth, and reporting it as a stale
+      // conflict would make an idempotent retry look like a failure. This is
+      // checked before the expected_revision rejection, on every attempt.
+      const duplicate = await this.priorReceipt(actor.endpointId, input.requestId, payloadHash);
+      if (duplicate) return { ...duplicate.receipt, replay: true };
+      if (typeof input.expectedRevision === 'number' && txState.revision !== input.expectedRevision) {
+        throw new SwitchboardError(
+          'CONFLICT',
+          `expected_revision ${input.expectedRevision} no longer matches the committed revision`,
+        );
+      }
+      // Desired state is reconciled from THIS snapshot, the same one the CAS
+      // below guards, so a retry can never apply permissions derived from a
+      // stale view over a concurrent writer's fresh rows.
+      const desired = await reconcile(txState);
+      // ACCESS-001-SWB-R2 (Latchkey review): the observer role is read-only by
+      // definition at provisioning time (assertScopesAllowedForRole). Access
+      // management must not be able to authorize writes for an observer
+      // identity - role widening stays an explicit owner action. Revoke and
+      // read-only narrowing remain allowed; a write grant is denied truthfully.
+      if (txState.endpoint?.role === 'observer' &&
+          desired.some((d) => d.permissions.includes('write'))) {
+        return {
+          request_id: input.requestId,
+          identity_id: input.identityId,
+          provider: 'switchboard',
+          actor_id: actor.endpointId,
+          before: txState.grants.map((g) => ({ scope: g.scope, permissions: g.permissions })),
+          after: null,
+          revision: txState.revision,
+          outcome: 'denied',
+          effective_verified: false,
+          binding_status: txState.bindingStatus,
+          next_action: 'Observer identities are read-only by role; granting write requires an explicit owner role change',
+        };
+      }
+      const observedRevision = txState.revision;
+      const after = desired.map((d) => ({ scope: d.scope, permissions: d.permissions }));
+      // The CAS is what makes this exact: the batch only commits if
+      // observedRevision was still the committed revision at execution time,
+      // and each grant upsert bumps MAX(revision) by exactly one, so the
+      // committed revision is observed + rows written. A receipt can never
+      // name a revision that never existed.
+      const committed: Record<string, unknown> = {
+        request_id: input.requestId,
+        identity_id: input.identityId,
+        provider: 'switchboard',
+        actor_id: actor.endpointId,
+        before: txState.grants.map((g) => ({ scope: g.scope, permissions: g.permissions })),
+        after,
+        revision: observedRevision + desired.length,
+        outcome: 'applied',
+        effective_verified: false, // verified by readback below, before returning
+        binding_status: txState.bindingStatus,
+      };
+      try {
+        await this.db.transaction(async (tx) => {
+          await tx.execute(casReceiptSql, [
+            actor.endpointId, input.requestId, op, payloadHash,
+            projectId, input.identityId, observedRevision,
+            JSON.stringify(committed), now,
+          ]);
+          for (const d of desired) await tx.execute(grantSql, grantParamsFor(d));
+        });
+        receipt = committed;
+        break;
+      } catch (err) {
+        if (casAbort(err)) {
+          // LATCHKEY-SWB-LOCAL-ACCEPT: a lost CAS is checked for a committed
+          // duplicate BEFORE it is called a stale conflict. If this exact
+          // (actor, request_id, payload) already committed - the concurrent
+          // twin of an idempotent retry - the durable receipt is the truth and
+          // returning it is correct; only a genuinely different request with a
+          // stale expectation is a conflict.
+          const lostTo = await this.priorReceipt(actor.endpointId, input.requestId, payloadHash);
+          if (lostTo) return { ...lostTo.receipt, replay: true };
+          // A caller-supplied expectation is a promise about committed state;
+          // losing that race is a typed conflict, never a silent retry.
+          if (typeof input.expectedRevision === 'number') {
+            throw new SwitchboardError(
+              'CONFLICT',
+              `expected_revision ${input.expectedRevision} no longer matches the committed revision`,
+            );
+          }
+          if (attempt >= maxAttempts) {
+            throw new SwitchboardError(
+              'CONFLICT',
+              `access change did not commit after ${maxAttempts} concurrent attempts; re-read access state and retry with a fresh request_id`,
+            );
+          }
+          continue;
+        }
+        if (!isConstraintError(err)) throw err;
+        // Lost commit race on the receipt PK: the same (actor, request_id) may
+        // have committed concurrently. Return the prior receipt only when it
+        // exists; otherwise the mutation genuinely failed - never claim applied.
+        const prior = await this.priorReceipt(actor.endpointId, input.requestId, payloadHash);
+        if (prior) return { ...prior.receipt, replay: true };
+        throw err;
+      }
+    }
+    if (receipt === undefined) {
+      throw new SwitchboardError('CONFLICT', 'access change did not commit');
+    }    // ACCESS-001-SWB-R1: an expected_revision guard that lost a race between
+    // our read and our batch commits nothing and writes no receipt — surface
+    // that as the typed optimistic-concurrency failure it is.
+    if (typeof input.expectedRevision === 'number') {
+      const committedReceipt = await this.db.queryFirst<{ receipt: string }>(
+        `SELECT receipt FROM access_receipts WHERE actor_id = ? AND request_id = ?`,
+        [actor.endpointId, input.requestId]
+      );
+      if (!committedReceipt) {
+        throw new SwitchboardError(
+          'CONFLICT',
+          `expected_revision ${input.expectedRevision} no longer matches the committed revision; re-read access state and retry with a fresh request_id`,
+        );
+      }
+    }
+
+    // Serving-provider readback: only an applied receipt verified against the
+    // state authentication ACTUALLY enforces counts as effective.
+    // ACCESS-001-SWB-R1: verification consults the same resolution path as
+    // authenticate() (canonical grants, else active unexpired legacy
+    // credential scopes), so a receipt can never claim effective_verified
+    // while real auth would disagree. A row superseded by a later authorized
+    // change (higher revision) still counts as truthfully applied.
+    const verified = await this.readAccessState(projectId, input.identityId);
+    // ACCESS-001-SWB-R2 (Latchkey review): verification compares against the
+    // in-transaction before-snapshot the receipt actually records, not the
+    // racy pre-transaction read.
+    const receiptBefore = receipt.before as Array<{ scope: string; permissions: string[] }>;
+    const expectedAfter = receipt.after as Array<{ scope: string; permissions: string[] }>;
+    const rowsOk = expectedAfter.every((d) => {
+      const row = verified.grants.find((g) => g.scope === d.scope);
+      return !!row && (JSON.stringify(row.permissions) === JSON.stringify(d.permissions) ||
+        row.revision > (receipt.revision as number));
+    });
+    const superseded = verified.revision > (receipt.revision as number);
+    const canonicalAfter = await this.resolveEffectiveScopes(projectId, input.identityId);
+    const enforcedAfter = canonicalAfter ?? await this.legacyEffectiveScopes(projectId, input.identityId);
+    // Diff desired against what the identity exercised before (canonical
+    // rows, or the legacy scopes when no canonical rows existed yet) so the
+    // auth-consistency check proves added permissions are live and removed
+    // permissions are really gone — including the legacy fallback.
+    const legacyBefore = receiptBefore.length === 0 ? await this.legacyEffectiveScopes(projectId, input.identityId) : [];
+    const beforeMap = new Map(receiptBefore.map((g) => [g.scope, g.permissions] as const));
+    if (receiptBefore.length === 0 && legacyBefore.length) beforeMap.set(projectId, legacyBefore);
+    const addedPerms = new Set<string>();
+    const removedPerms = new Set<string>();
+    for (const d of expectedAfter) {
+      const priorPerms = beforeMap.get(d.scope) ?? [];
+      for (const p of d.permissions) if (!priorPerms.includes(p)) addedPerms.add(p);
+      for (const p of priorPerms) if (!d.permissions.includes(p)) removedPerms.add(p);
+    }
+    const authOk = superseded || (
+      [...addedPerms].every((p) => enforcedAfter.includes(p)) &&
+      ![...removedPerms].some((p) => enforcedAfter.includes(p))
+    );
+    const effectiveVerified = rowsOk && authOk;
+    receipt.effective_verified = effectiveVerified;
+    receipt.revision_observed = verified.revision;
+    receipt.outcome = effectiveVerified ? 'applied' : 'unchanged';
+    if (!effectiveVerified) {
+      receipt.next_action = 'Committed state does not match the requested change; inspect access_get before retrying';
+    }
+    // Persist the verified outcome on the stored receipt.
+    await this.db.execute(
+      `UPDATE access_receipts SET receipt = ? WHERE actor_id = ? AND request_id = ?`,
+      [JSON.stringify(receipt), actor.endpointId, input.requestId],
+    );
+    return receipt;
+  }
+
+  async accessSet(
+    actor: AuthPrincipal,
+    input: {
+      identityId: string;
+      grants: Array<{ scope: string; permissions: string[] }>;
+      mode?: 'exact' | 'additive';
+      requestId: string;
+      expectedRevision?: number;
+    },
+  ): Promise<Record<string, unknown>> {
+    return this.applyAccessChange(actor, 'access_set', input);
+  }
+
+  async accessRevoke(
+    actor: AuthPrincipal,
+    input: { identityId: string; scope?: string; requestId: string; expectedRevision?: number },
+  ): Promise<Record<string, unknown>> {
+    return this.applyAccessChange(actor, 'access_revoke', input);
+  }
+
+  /**
+   * ACCESS-001-SWB-R1: validate that an identity is a legal steward/target
+   * for owner consent. Admin identities are never eligible.
+   */
+  async ownerBindingTarget(projectId: string, identityId: string): Promise<void> {
+    const target = await this.db.queryFirst<{ role: string }>(
+      `SELECT role FROM endpoints WHERE id = ? AND project_id = ?`,
+      [identityId, projectId]
+    );
+    if (!target) {
+      throw new SwitchboardError('NOT_FOUND', `Identity '${identityId}' not found in project`);
+    }
+    if (target.role === 'admin') {
+      throw new SwitchboardError('FORBIDDEN', 'Steward consent cannot be granted to an administrator identity');
+    }
+  }
+
+  /**
+   * ACCESS-001-SWB-R1: record owner consent through the OWNER-VERIFIED
+   * consent surface (the OAuth authorize endpoint, owner passphrase). This
+   * is the supported bootstrap path for steward authority when no live
+   * admin credential exists: the same owner verification that approves an
+   * OAuth binding may grant or withdraw the separate steward management
+   * consent. It is deliberately NOT reachable through conversational access
+   * operations, never touches credentials, tokens or admin identities, and
+   * preserves the admin-credential route in approveStewardConsent.
+   */
+  async applyOwnerConsent(
+    projectId: string,
+    identityId: string,
+    action: 'grant' | 'withdraw',
+    requestId: string,
+  ): Promise<Record<string, unknown>> {
+    await this.ownerBindingTarget(projectId, identityId);
+    if (action === 'grant') {
+      await this.db.execute(
+        `INSERT INTO access_bindings (project_id, endpoint_id, consent_status, consented_by, request_id, created_at)
+        VALUES (?, ?, 'consented', 'owner-consent', ?, ?)
+        ON CONFLICT(project_id, endpoint_id)
+        DO UPDATE SET consent_status = 'consented', consented_by = 'owner-consent',
+                      request_id = excluded.request_id, created_at = excluded.created_at`,
+        [projectId, identityId, requestId, Date.now()]
+      );
+    } else {
+      await this.db.execute(
+        `DELETE FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
+        [projectId, identityId]
+      );
+    }
+    return {
+      identity_id: identityId,
+      consent_status: action === 'grant' ? 'consented' : 'withdrawn',
+      consented_by: 'owner-consent',
+    };
+  }
+
+  /** Authoritative read of one identity's current access state. */
+  async accessGet(actor: AuthPrincipal, identityId: string): Promise<Record<string, unknown>> {
+    if (!identityId || typeof identityId !== 'string') {
+      throw new SwitchboardError('INVALID_INPUT', 'identity_id is required');
+    }
+    const state = await this.readAccessState(actor.projectId, identityId);
+    if (!state.endpoint) {
+      throw new SwitchboardError('NOT_FOUND', `Identity '${identityId}' not found in project '${actor.projectId}'`);
+    }
+    const canonicalScopes = await this.resolveEffectiveScopes(actor.projectId, identityId);
+    let effectiveScopes = canonicalScopes;
+    let source = canonicalScopes === null ? 'legacy_credential_scopes' : 'canonical_grants';
+    if (effectiveScopes === null) {
+      // Legacy path: report the union of ACTIVE, UNEXPIRED credential scopes
+      // so access_get is truthful before any canonical grant exists.
+      // ACCESS-001-SWB-R1: expired credentials no longer count as access.
+      effectiveScopes = await this.legacyEffectiveScopes(actor.projectId, identityId);
+    }
+    // ACCESS-001-SWB-R1: lifecycle parity — a suspended or retired identity
+    // has no effective access no matter what its grants or credentials say,
+    // matching what authentication actually enforces.
+    if (state.lifecycleState === 'suspended' || state.lifecycleState === 'retired') {
+      effectiveScopes = [];
+      source = `lifecycle_${state.lifecycleState}`;
+    }
+    return {
+      identity_id: identityId,
+      provider: 'switchboard',
+      project_id: actor.projectId,
+      role: state.endpoint.role,
+      grants: state.grants.map((g) => ({ scope: g.scope, permissions: g.permissions })),
+      revision: state.revision,
+      effective_scopes: effectiveScopes,
+      source,
+      binding_status: state.bindingStatus,
+      lifecycle_state: state.lifecycleState,
+      steward_consent: state.stewardConsent === 'consented' ? 'consented' : 'none',
+    };
+  }
+
+  /** Bounded listing; no token material or hashes, ever. */
+  async accessList(actor: AuthPrincipal, identityId?: string): Promise<Record<string, unknown>> {
+    if (identityId) return { identities: [await this.accessGet(actor, identityId)] };
+    const endpoints = await this.db.query<{ id: string; role: string }>(
+      `SELECT id, role FROM endpoints WHERE project_id = ? ORDER BY id LIMIT 200`,
+      [actor.projectId]
+    );
+    const identities: Record<string, unknown>[] = [];
+    for (const e of endpoints) {
+      const state = await this.readAccessState(actor.projectId, e.id);
+      const canonicalScopes = await this.resolveEffectiveScopes(actor.projectId, e.id);
+      let effectiveScopes = canonicalScopes;
+      let source = canonicalScopes === null ? 'legacy_credential_scopes' : 'canonical_grants';
+      if (effectiveScopes === null) effectiveScopes = await this.legacyEffectiveScopes(actor.projectId, e.id);
+      // ACCESS-001-SWB-R1: lifecycle parity for the list surface too.
+      if (state.lifecycleState === 'suspended' || state.lifecycleState === 'retired') {
+        effectiveScopes = [];
+        source = `lifecycle_${state.lifecycleState}`;
+      }
+      identities.push({
+        identity_id: e.id,
+        provider: 'switchboard',
+        role: e.role,
+        grants: state.grants.map((g) => ({ scope: g.scope, permissions: g.permissions })),
+        revision: state.revision,
+        effective_scopes: effectiveScopes,
+        source,
+        binding_status: state.bindingStatus,
+        lifecycle_state: state.lifecycleState,
+        steward_consent: state.stewardConsent === 'consented' ? 'consented' : 'none',
+      });
+    }
+    return { identities, bounded: endpoints.length >= 200 };
   }
 }

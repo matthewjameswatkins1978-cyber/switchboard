@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { AuthService, sha256 } from '../auth/auth-service.js';
 import { SwitchboardService } from '../core/service.js';
 import { SwitchboardError } from '../core/errors.js';
-import { requireAdmin, requireOp } from '../core/authorize.js';
+import { requireAccessManage, requireAdmin, requireOp } from '../core/authorize.js';
 import { MetricsCollector } from '../core/metrics.js';
 import { renderDashboardHtml } from './dashboard.js';
 import {
@@ -10,7 +10,13 @@ import {
   MAX_BODY_BYTES,
   MAX_BATCH_MESSAGES,
   CreateEndpointSchema,
+  EnrolEndpointSchema,
   CreateChannelSchema,
+  AccessSetSchema,
+  AccessGetSchema,
+  AccessListSchema,
+  AccessRevokeSchema,
+  StewardConsentSchema,
 } from '../core/schema.js';
 import type { AuthPrincipal } from '../core/types.js';
 import { acceptsProtocol, PROTOCOL_HEADER, PROTOCOL_INFO } from '../operations/control.js';
@@ -385,7 +391,7 @@ export function createSwitchboardApp(deps: AppDependencies) {
     requireOp(principal, 'registerEndpoint');
     const body = await c.req.json();
     const parsed = CreateEndpointSchema.parse(body);
-    await auth.registerEndpoint(principal.projectId, parsed.id, parsed.name, parsed.role);
+    await auth.registerEndpoint(principal.projectId, parsed.id, parsed.name, parsed.role, { createOnly: parsed.create_only === true });
     return c.json({ endpointId: parsed.id, status: 'registered' }, 201);
   });
 
@@ -405,6 +411,26 @@ export function createSwitchboardApp(deps: AppDependencies) {
       body.expiresInMs
     );
     return c.json({ endpointId: body.endpointId, status: 'issued' }, 201);
+  });
+
+  // SWB-ENROL-001: machine-enroller authority. A credential carrying the
+  // 'enroll' scope may create NEW agent endpoints in its own project with a
+  // client-generated token at fixed ['read','write'] scopes. Never admin:
+  // existing identities are untouched (CONFLICT), scopes are not caller
+  // selectable, no expiry is set, and the presented token is only ever
+  // hashed (never logged, never returned).
+  app.post('/api/v1/enrol', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireOp(principal, 'enrollAgent');
+    const body = await c.req.json();
+    const parsed = EnrolEndpointSchema.parse(body);
+    const result = await auth.enrollEndpoint(
+      principal.projectId,
+      parsed.id,
+      parsed.name,
+      parsed.token
+    );
+    return c.json(result, result.status === 'replayed' ? 200 : 201);
   });
 
   // Credential rotation: self-service is least-privilege, admin retains full
@@ -483,6 +509,83 @@ export function createSwitchboardApp(deps: AppDependencies) {
   });
 
   // Endpoint retirement (admin only; enforced in the service layer)
+  // =========================================================================
+  // ACCESS-001-SWB: separate admin consent capability. Recording or
+  // withdrawing steward consent is an explicit OWNER action on an admin
+  // credential — deliberately separate from the conversational access
+  // operations so ordinary access changes can never grant authority.
+  // =========================================================================
+  app.post('/api/v1/admin/access/steward-consent', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireAdmin(principal, 'approveStewardConsent');
+    requireOp(principal, 'approveStewardConsent');
+    const body = await c.req.json();
+    const parsed = StewardConsentSchema.parse(body);
+    return c.json(await auth.approveStewardConsent(principal, { identityId: parsed.identity_id, requestId: parsed.request_id }), 200);
+  });
+
+  app.delete('/api/v1/admin/access/steward-consent/:id', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireAdmin(principal, 'clearStewardConsent');
+    requireOp(principal, 'clearStewardConsent');
+    return c.json(await auth.clearStewardConsent(principal, c.req.param('id')), 200);
+  });
+
+  // =========================================================================
+  // ACCESS-001-SWB: conversational access administration. HTTP and MCP
+  // funnel through the same domain checks (requireOp + requireAccessManage);
+  // the actor is ALWAYS the authenticated transport principal — a
+  // caller-supplied actor field is never proof of authority.
+  // =========================================================================
+  app.post('/api/v1/access/set', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireOp(principal, 'accessSet');
+    requireAccessManage(principal, 'accessSet');
+    const body = await c.req.json();
+    const parsed = AccessSetSchema.parse(body);
+    const receipt = await auth.accessSet(principal, {
+      identityId: parsed.identity_id,
+      grants: parsed.grants,
+      mode: parsed.mode,
+      requestId: parsed.request_id,
+      expectedRevision: parsed.expected_revision,
+    });
+    return c.json(receipt, 200);
+  });
+
+  app.post('/api/v1/access/get', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireOp(principal, 'accessGet');
+    requireAccessManage(principal, 'accessGet');
+    const body = await c.req.json();
+    const parsed = AccessGetSchema.parse(body);
+    return c.json(await auth.accessGet(principal, parsed.identity_id), 200);
+  });
+
+  app.post('/api/v1/access/list', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireOp(principal, 'accessList');
+    requireAccessManage(principal, 'accessList');
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = AccessListSchema.parse(body ?? {});
+    return c.json(await auth.accessList(principal, parsed.identity_id), 200);
+  });
+
+  app.post('/api/v1/access/revoke', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireOp(principal, 'accessRevoke');
+    requireAccessManage(principal, 'accessRevoke');
+    const body = await c.req.json();
+    const parsed = AccessRevokeSchema.parse(body);
+    const receipt = await auth.accessRevoke(principal, {
+      identityId: parsed.identity_id,
+      scope: parsed.scope,
+      requestId: parsed.request_id,
+      expectedRevision: parsed.expected_revision,
+    });
+    return c.json(receipt, 200);
+  });
+
   app.post('/api/v1/admin/endpoints/:id/retire', async (c) => {
     const principal = await requirePrincipal(c);
     const targetEndpointId = c.req.param('id');
