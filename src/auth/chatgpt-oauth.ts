@@ -1,16 +1,34 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { DurableObjectNamespace, Request as WorkerRequest } from '@cloudflare/workers-types';
 import type { OAuthProvider, OAuthProviderOptions } from '@cloudflare/workers-oauth-provider';
-import { sha256 } from './auth-service.js';
+import { sha256, AuthService } from './auth-service.js';
+import { D1Adapter } from '../db/d1-adapter.js';
+import { SwitchboardError } from '../core/errors.js';
 import { retireArbitraryExpiry } from './oauth-records.js';
 import type { OAuthRecordStore } from './oauth-records.js';
 import type { AuthPrincipal } from '../core/types.js';
 
-// ACCESS-001-SWB: the OAuth-bound identity is explicit configuration,
+// ACCESS-001-SWB / R1: the OAuth-bound identity is explicit configuration,
 // not a hardcoded assumption. The binding is owner-approved at the consent
 // screen (owner passphrase) and revocable by withdrawing the binding.
-const endpointId = process.env.CHATGPT_OAUTH_ENDPOINT_ID ?? 'lucy-chat';
 const scope = 'switchboard';
+
+function defaultEndpointId(env: ChatGptOAuthEnv): string {
+  return env.CHATGPT_OAUTH_ENDPOINT_ID ?? 'lucy-chat';
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (ch) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] as string
+  ));
+}
+
+const identityPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+// One-time consent handles make the owner-consent audit request id replay-safe.
+async function consentRequestId(handle: string): Promise<string> {
+  return 'owner-consent-' + (await sha256(handle)).slice(0, 32);
+}
 const routes = {
   mcp: '/mcp/chatgpt',
   authorize: '/oauth/chatgpt/authorize',
@@ -34,6 +52,8 @@ export interface ChatGptOAuthEnv {
   CHATGPT_OAUTH_STATE?: DurableObjectNamespace;
   CHATGPT_OAUTH_DISABLED?: string;
   CHATGPT_OAUTH_LIMIT?: { limit(input: { key: string }): Promise<{ success: boolean }> };
+  /** ACCESS-001-SWB-R1: D1 binding used to validate consent targets and record owner consent. */
+  DB?: unknown;
 }
 
 type OAuthContext = Parameters<OAuthProvider<ChatGptOAuthEnv>['fetch']>[2];
@@ -78,7 +98,10 @@ export async function routeChatGptOAuth(
     await import('@cloudflare/workers-oauth-provider');
   const resource = origin + routes.mcp;
   const allowsRedirect = (uri: string) => redirects.includes(uri);
-  type Approval = { ownerHash: string; projectId: string; redirectUri: string };
+  // ACCESS-001-SWB-R1: distinct target binding approved by the owner for
+  // THIS grant (per-grant stable identity), plus a separately explicit
+  // owner election of steward management authority for that identity.
+  type Approval = { ownerHash: string; projectId: string; redirectUri: string; endpointId?: string; steward?: boolean };
   const hasApproval = (props: Approval | undefined) =>
     props?.ownerHash === ownerHash && props.projectId === projectId && allowsRedirect(props.redirectUri ?? '');
 
@@ -127,13 +150,16 @@ export async function routeChatGptOAuth(
       return undefined;
     },
     tokenExchangeCallback(options) {
-      if (!hasApproval(options.props) || options.userId !== endpointId ||
+      // ACCESS-001-SWB-R1: a grant is bound to the identity the owner
+      // approved for it, not to one globally-configured endpoint.
+      const bound = options.props?.endpointId ?? defaultEndpointId(env);
+      if (!hasApproval(options.props) || options.userId !== bound ||
           options.resource !== resource || !validScopes(options.requestedScope)) {
         console.warn(JSON.stringify({
           event: 'switchboard.oauth.token_policy_rejected',
           grantType: options.grantType,
           ownerApproval: !!hasApproval(options.props),
-          identity: options.userId === endpointId,
+          identity: options.userId === bound,
           audience: options.resource === resource,
           scope: validScopes(options.requestedScope),
         }));
@@ -142,14 +168,29 @@ export async function routeChatGptOAuth(
     },
     apiHandler: {
       async fetch(apiRequest: Request, _env: ChatGptOAuthEnv, context: OAuthContext & { props?: Approval; auth?: { scope: string[]; userId: string } }) {
-        if (!hasApproval(context.props) || context.auth?.userId !== endpointId || !context.auth.scope.includes(scope)) {
+        // ACCESS-001-SWB-R1: the served identity is the one the owner
+        // actually approved for THIS grant (distinct per-grant binding),
+        // and the consent ceiling is read/write plus the access-manage
+        // capability only when the owner separately elected steward
+        // authority on the same consent screen. Nothing ordinary can mint
+        // access-manage; the ceiling is intersected again per request
+        // against live canonical state in the serving handler.
+        const identity = context.props?.endpointId ?? defaultEndpointId(env);
+        const stewardElected = context.props?.steward === true;
+        if (!hasApproval(context.props) || context.auth?.userId !== identity || !context.auth.scope.includes(scope)) {
           return new Response(null, {
             status: 401,
             headers: { 'WWW-Authenticate': 'Bearer error="invalid_token", resource_metadata="' +
               origin + routes.resourceMetadata + '"' },
           });
         }
-        return serve(apiRequest, { endpointId, projectId, role: 'agent', scopes: ['read', 'write'] });
+        return serve(apiRequest, {
+          endpointId: identity,
+          projectId,
+          role: 'agent',
+          scopes: stewardElected ? ['read', 'write', 'access-manage'] : ['read', 'write'],
+          steward: stewardElected,
+        });
       },
     },
     defaultHandler: {
@@ -177,11 +218,24 @@ export async function routeChatGptOAuth(
             // Chromium applies form-action to the authorization redirect as well as the POST.
             consent.headers.set('Content-Security-Policy',
               "default-src 'none'; form-action 'self' " + redirect.origin + "; frame-ancestors 'none'");
+            // ACCESS-001-SWB-R1: the owner approves a DISTINCT target
+            // identity per grant (default preserved for the existing
+            // lucy-chat binding) and separately elects whether this
+            // identity receives steward management authority. Two
+            // independent decisions, both owner-passphrase verified.
+            const defaultIdentity = defaultEndpointId(authEnv);
             return new Response(
               '<!doctype html><html lang="en"><meta charset="utf-8"><title>Switchboard approval</title>' +
               '<h1>Approve Switchboard access</h1><p>Grant ' + redirect.hostname +
-              ' read and write access as lucy-chat.</p><form method="post" action="' + routes.authorize + '">' +
+              ' read and write access as:</p><form method="post" action="' + routes.authorize + '">' +
               '<input type="hidden" name="handle" value="' + encodeURIComponent(consent.handle) + '">' +
+              '<label>Identity <input name="identity" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" value="' +
+              escapeHtml(defaultIdentity) + '"></label><br>' +
+              '<label>Steward management authority <select name="steward">' +
+              '<option value="">No (ordinary read/write only)</option>' +
+              '<option value="grant">Grant steward authority</option>' +
+              '<option value="withdraw">Withdraw steward authority</option>' +
+              '</select></label><br>' +
               '<label>Owner passphrase <input name="owner" type="password" required autocomplete="off"></label>' +
               '<button type="submit">Verify and approve</button></form></html>',
               { headers: consent.headers },
@@ -214,14 +268,51 @@ export async function routeChatGptOAuth(
           if (!timingSafeEqual(Buffer.from(supplied), Buffer.from(ownerHash))) {
             return new Response('Owner verification failed', { status: 403, headers });
           }
+          // ACCESS-001-SWB-R1: bootstrap of steward consent goes through
+          // the EXISTING verified owner mechanism (owner passphrase at the
+          // consent screen), never through direct database credential
+          // activation or tool bypass, and never through the admin-only
+          // conversational route (which would be circular when no live
+          // admin credential exists). The target must be a real, non-admin
+          // identity in the OAuth project before anything is bound.
+          const targetIdentity = (form.get('identity') ?? '').trim() || defaultEndpointId(env);
+          if (!identityPattern.test(targetIdentity)) {
+            return new Response('Invalid identity', { status: 400, headers });
+          }
+          const stewardAction = form.get('steward') === 'grant'
+            ? 'grant'
+            : form.get('steward') === 'withdraw' ? 'withdraw' : null;
+          const ownerDb = env.DB
+            ? new AuthService(new D1Adapter(env.DB as never))
+            : null;
+          try {
+            if (ownerDb) {
+              await ownerDb.ownerBindingTarget(projectId, targetIdentity);
+              if (stewardAction) {
+                await ownerDb.applyOwnerConsent(projectId, targetIdentity, stewardAction,
+                  await consentRequestId(form.get('handle') ?? ''));
+              }
+            }
+          } catch (error) {
+            if (error instanceof SwitchboardError) {
+              return new Response(error.message, { status: error.code === 'NOT_FOUND' ? 404 : 403, headers });
+            }
+            throw error;
+          }
           const approved = await oauth.approveConsent(authRequest, form.get('handle') ?? '', { scope: [scope] });
           const { redirectTo } = await oauth.completeAuthorization({
             request: approved.request,
-            userId: endpointId,
+            userId: targetIdentity,
             revokeExistingGrants: false,
             metadata: {},
             scope: [scope],
-            props: { ownerHash, projectId, redirectUri: approved.request.redirectUri },
+            props: {
+              ownerHash,
+              projectId,
+              redirectUri: approved.request.redirectUri,
+              endpointId: targetIdentity,
+              steward: stewardAction === 'grant',
+            },
           });
           for (const [name, value] of Object.entries(headers)) approved.headers.set(name, value);
           approved.headers.set('Location', redirectTo);

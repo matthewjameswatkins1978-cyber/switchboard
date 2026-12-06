@@ -31,7 +31,18 @@ function serveOAuth(
     // narrowed or revoked grant applies to the next OAuth request without
     // touching the token; legacy scopes apply only until a grant exists.
     const canonical = await resolveCanonicalAccess(db, principal.projectId, principal.endpointId);
-    if (canonical.scopes !== null) principal = { ...principal, scopes: canonical.scopes, steward: canonical.steward };
+    // ACCESS-001-SWB-R1: effective OAuth rights are the owner-approved
+    // consent ceiling intersected with live canonical grant state, plus the
+    // access-manage capability only while BOTH the owner-elected steward
+    // authority at authorization time AND the live owner steward binding
+    // are present. Consent withdrawal therefore bites on the next request
+    // without touching the token, and ordinary grants can never
+    // self-elevate: the ceiling is fixed at the consent screen.
+    const ceiling = principal.scopes;
+    let scopes = canonical.scopes ?? ceiling.filter((s) => s === 'read' || s === 'write');
+    const stewardEffective = canonical.steward && ceiling.includes('access-manage');
+    if (stewardEffective) scopes = [...new Set([...scopes, 'access-manage'])];
+    principal = { ...principal, scopes, steward: stewardEffective };
     if (isPausedSetting(env.SWITCHBOARD_PAUSED)) {
       return new Response(null, { status: 503, headers: { 'Retry-After': '120' } });
     }
@@ -41,10 +52,13 @@ function serveOAuth(
        WHERE e.id = ? AND e.project_id = ?`,
       [principal.endpointId, principal.projectId],
     );
-    if (endpoint?.role !== 'agent' || endpoint.state === 'retired') {
+    // ACCESS-001-SWB-R1: suspended parity — credential-plane suspension
+    // bites the OAuth surface exactly like retirement does.
+    if (endpoint?.role !== 'agent' || endpoint.state === 'retired' || endpoint.state === 'suspended') {
       return new Response(null, { status: 403 });
     }
     return serveWebMcp(req, service, principal, {
+      authService: new AuthService(db),
       allowCredentialRotation: false,
       audit(tool) {
         const receiptId = crypto.randomUUID();

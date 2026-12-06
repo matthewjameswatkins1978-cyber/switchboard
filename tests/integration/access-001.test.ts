@@ -363,4 +363,177 @@ describe('Access management (ACCESS-001-SWB)', () => {
       expect(other.steward).toBe(false);
     });
   });
+
+  // =========================================================================
+  // ACCESS-001-SWB-R1: contract-violation repairs.
+  // =========================================================================
+  describe('R1: legacy revoke leaves an enforced tombstone, not a fallback', () => {
+    it('revokes ALL access on a legacy identity and denies the very next operation', async () => {
+      // target-agent is a real legacy RW bearer with NO canonical rows yet.
+      expect(await resolveCanonicalAccess(db, projectId, 'target-agent').then((r) => r.scopes)).toBeNull();
+      const revoke = await request('POST', '/api/v1/access/revoke', adminToken, {
+        identity_id: 'target-agent',
+        request_id: 'req-r1-revoke-legacy-1',
+      });
+      expect(revoke.status).toBe(200);
+      expect(revoke.body.outcome).toBe('applied');
+      expect(revoke.body.effective_verified).toBe(true);
+      // The tombstone is durable canonical state, not an absent row.
+      const canonical = await resolveCanonicalAccess(db, projectId, 'target-agent');
+      expect(canonical.scopes).toEqual([]);
+      // The OLD pre-grant bearer authenticates but carries no scopes at all.
+      expect(await effectiveScopes(targetToken)).toEqual([]);
+      const send = await request('POST', '/api/v1/messages', targetToken, {
+        id: 'msg-r1-denied-001',
+        recipientType: 'endpoint',
+        recipientId: 'peer-agent',
+        kind: 'chat/text.v1',
+        subject: 'post-revoke probe',
+        payload: { text: 'legacy fallback must not resurrect' },
+      });
+      expect(send.status).toBe(403);
+      // Readback is truthful: canonical source, tombstone row, no access.
+      const state = await request('POST', '/api/v1/access/get', adminToken, { identity_id: 'target-agent' });
+      expect(state.status).toBe(200);
+      expect(state.body.source).toBe('canonical_grants');
+      expect(state.body.effective_scopes).toEqual([]);
+      expect(state.body.grants).toEqual([{ scope: projectId, permissions: [] }]);
+    });
+
+    it('persists a tombstone for an exact empty set on a legacy identity', async () => {
+      const res = await auth.accessSet(
+        { endpointId: 'admin', projectId, role: 'admin', scopes: ['read', 'write', 'dispatch', 'admin'] },
+        { identityId: 'target-agent', grants: [], mode: 'exact', requestId: 'req-r1-exact-empty-1' },
+      );
+      expect(res.outcome).toBe('applied');
+      expect(res.effective_verified).toBe(true);
+      expect(await effectiveScopes(targetToken)).toEqual([]);
+      const canonical = await resolveCanonicalAccess(db, projectId, 'target-agent');
+      expect(canonical.scopes).toEqual([]);
+    });
+
+    it('preserves legacy read/write when an additive change first migrates the identity', async () => {
+      const res = await request('POST', '/api/v1/access/set', adminToken, {
+        identity_id: 'target-agent',
+        grants: [{ scope: projectId, permissions: ['read'] }],
+        mode: 'additive',
+        request_id: 'req-r1-additive-migrate-1',
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.outcome).toBe('applied');
+      // Legacy read/write is carried into the canonical row; additive widens only.
+      expect(res.body.after).toEqual([{ scope: projectId, permissions: ['read', 'write'] }]);
+      expect(await effectiveScopes(targetToken)).toEqual(['read', 'write']);
+    });
+  });
+
+  describe('R1: lifecycle and expiry parity in access_get', () => {
+    it('excludes expired credentials from legacy reporting and authentication', async () => {
+      await auth.registerEndpoint(projectId, 'expiring-agent', 'Expiring', 'agent');
+      await auth.issueToken(projectId, 'expiring-agent', 'expiring-token-access-001-000001', ['read', 'write'], -1000);
+      await expect(auth.authenticate('Bearer expiring-token-access-001-000001')).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+      const state = await request('POST', '/api/v1/access/get', adminToken, { identity_id: 'expiring-agent' });
+      expect(state.status).toBe(200);
+      expect(state.body.source).toBe('legacy_credential_scopes');
+      // The expired credential contributes nothing to effective access.
+      expect(state.body.effective_scopes).toEqual([]);
+    });
+
+    it('reports suspended identities with zero effective access like authentication does', async () => {
+      const suspend = await request('POST', '/api/v1/admin/endpoints/target-agent/suspend', adminToken, {});
+      expect(suspend.status).toBe(200);
+      await expect(auth.authenticate(`Bearer ${targetToken}`)).rejects.toMatchObject({ code: 'SUSPENDED' });
+      const state = await request('POST', '/api/v1/access/get', adminToken, { identity_id: 'target-agent' });
+      expect(state.status).toBe(200);
+      expect(state.body.lifecycle_state).toBe('suspended');
+      expect(state.body.effective_scopes).toEqual([]);
+      expect(state.body.source).toBe('lifecycle_suspended');
+      const listed = await request('POST', '/api/v1/access/list', adminToken, {});
+      const target = listed.body.identities.find((i: any) => i.identity_id === 'target-agent');
+      expect(target.effective_scopes).toEqual([]);
+      expect(target.source).toBe('lifecycle_suspended');
+    });
+  });
+
+  describe('R1: serialized revisions and optimistic expected_revision', () => {
+    it('applies concurrent distinct request_ids with distinct monotonic revisions', async () => {
+      const adminActor = { endpointId: 'admin', projectId, role: 'admin' as const, scopes: ['read', 'write', 'dispatch', 'admin'] };
+      const before = await auth.accessGet(adminActor, 'target-agent');
+      const actor = adminActor;
+      const [a, b] = await Promise.all([
+        auth.accessSet(actor, {
+          identityId: 'target-agent',
+          grants: [{ scope: projectId, permissions: ['read'] }],
+          mode: 'additive',
+          requestId: 'req-r1-concurrent-a',
+        }),
+        auth.accessSet(actor, {
+          identityId: 'target-agent',
+          grants: [{ scope: projectId, permissions: ['write'] }],
+          mode: 'additive',
+          requestId: 'req-r1-concurrent-b',
+        }),
+      ]);
+      expect(a.outcome).toBe('applied');
+      expect(b.outcome).toBe('applied');
+      // Serialized execution: distinct, monotonic revisions, no lost update.
+      expect((b.revision as number) - (a.revision as number)).toBe(1);
+      expect(a.revision as number).toBeGreaterThan(before.revision);
+      expect(await effectiveScopes(targetToken)).toEqual(['read', 'write']);
+      const state = await request('POST', '/api/v1/access/get', adminToken, { identity_id: 'target-agent' });
+      expect(state.body.effective_scopes).toEqual(['read', 'write']);
+    });
+
+    it('rejects a stale expected_revision as CONFLICT and commits nothing', async () => {
+      const current = await auth.accessGet(
+        { endpointId: 'admin', projectId, role: 'admin', scopes: ['read', 'write', 'dispatch', 'admin'] }, 'target-agent');
+      await request('POST', '/api/v1/access/set', adminToken, {
+        identity_id: 'target-agent',
+        grants: [{ scope: projectId, permissions: ['read'] }],
+        mode: 'exact',
+        request_id: 'req-r1-guard-1',
+      });
+      const res = await request('POST', '/api/v1/access/set', adminToken, {
+        identity_id: 'target-agent',
+        grants: [{ scope: projectId, permissions: ['read', 'write'] }],
+        mode: 'exact',
+        request_id: 'req-r1-guard-2',
+        expected_revision: current.revision,
+      });
+      expect(res.status).toBe(409);
+      expect(res.body.error.code).toBe('CONFLICT');
+      // Nothing from the rejected change was committed.
+      expect(await effectiveScopes(targetToken)).toEqual(['read']);
+      // A fresh expected revision succeeds.
+      const now = await auth.accessGet(
+        { endpointId: 'admin', projectId, role: 'admin', scopes: ['read', 'write', 'dispatch', 'admin'] }, 'target-agent');
+      const ok = await request('POST', '/api/v1/access/set', adminToken, {
+        identity_id: 'target-agent',
+        grants: [{ scope: projectId, permissions: ['read', 'write'] }],
+        mode: 'exact',
+        request_id: 'req-r1-guard-3',
+        expected_revision: now.revision,
+      });
+      expect(ok.status).toBe(200);
+      expect(ok.body.outcome).toBe('applied');
+      expect(await effectiveScopes(targetToken)).toEqual(['read', 'write']);
+    });
+  });
+
+  describe('R1: create-only registration closes the TOCTOU window', () => {
+    it('keeps exactly one winner under a concurrent same-id registration race', async () => {
+      const results = await Promise.allSettled([
+        auth.registerEndpoint(projectId, 'race-agent', 'Racer A', 'agent', { createOnly: true }),
+        auth.registerEndpoint(projectId, 'race-agent', 'Racer B', 'agent', { createOnly: true }),
+      ]);
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter((r) => r.status === 'rejected');
+      expect(fulfilled.length).toBe(1);
+      expect(rejected.length).toBe(1);
+      expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({ code: 'CONFLICT' });
+      // The survivor is intact, exactly one row, one name.
+      await auth.issueToken(projectId, 'race-agent', 'race-token-access-001-0000001', ['read']);
+      expect(await effectiveScopes('race-token-access-001-0000001')).toEqual(['read']);
+    });
+  });
 });
