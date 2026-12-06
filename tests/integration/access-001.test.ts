@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { SqliteAdapter } from '../../src/db/sqlite-adapter.js';
 import { initializeSchema } from '../../src/db/schema.js';
-import { AuthService, resolveCanonicalAccess } from '../../src/auth/auth-service.js';
+import { effectiveConsentScopes, AuthService, resolveCanonicalAccess } from '../../src/auth/auth-service.js';
 import { SwitchboardService } from '../../src/core/service.js';
 import { createSwitchboardApp } from '../../src/http/app.js';
 
@@ -534,6 +534,83 @@ describe('Access management (ACCESS-001-SWB)', () => {
       // The survivor is intact, exactly one row, one name.
       await auth.issueToken(projectId, 'race-agent', 'race-token-access-001-0000001', ['read']);
       expect(await effectiveScopes('race-token-access-001-0000001')).toEqual(['read']);
+    });
+  });
+
+  describe('R2 (Latchkey cross-review repairs)', () => {
+    it('denies write grants to observer identities but allows read-only narrowing', async () => {
+      await auth.registerEndpoint(projectId, 'watcher', 'Watcher', 'observer');
+      const obsToken = 'observer-token-access-001-000001';
+      await auth.issueToken(projectId, 'watcher', obsToken, ['read']);
+
+      const denied = await request('POST', '/api/v1/access/set', adminToken, {
+        identity_id: 'watcher',
+        grants: [{ scope: projectId, permissions: ['read', 'write'] }],
+        mode: 'exact',
+        request_id: 'r2-observer-write-1',
+      });
+      expect(denied.status).toBe(200);
+      expect(denied.body.outcome).toBe('denied');
+      expect(denied.body.next_action).toMatch(/read-only by role/i);
+      expect(denied.body.after).toBeNull();
+      // Nothing was written: the identity stays on its legacy scopes.
+      expect(await effectiveScopes(obsToken)).toEqual(['read']);
+
+      const allowed = await request('POST', '/api/v1/access/set', adminToken, {
+        identity_id: 'watcher',
+        grants: [{ scope: projectId, permissions: ['read'] }],
+        mode: 'exact',
+        request_id: 'r2-observer-read-1',
+      });
+      expect(allowed.status).toBe(200);
+      expect(allowed.body.outcome).toBe('applied');
+      expect(await effectiveScopes(obsToken)).toEqual(['read']);
+    });
+
+    it('never lets a stale write grant widen an observer past its role (defense in depth)', async () => {
+      await auth.registerEndpoint(projectId, 'watcher2', 'Watcher Two', 'observer');
+      const obsToken = 'observer2-token-access-001-00001';
+      await auth.issueToken(projectId, 'watcher2', obsToken, ['read']);
+      // Simulate stale/legacy bad data: a canonical write grant row exists.
+      await db.execute(
+        'INSERT INTO access_grants (project_id, endpoint_id, scope, permissions, revision, updated_at, updated_by) VALUES (?, ?, ?, ?, 1, ?, ?)',
+        [projectId, 'watcher2', projectId, JSON.stringify(['read', 'write']), Date.now(), 'fixture']
+      );
+      // Canonical grants govern, but the provisioning-time role invariant holds.
+      expect(await effectiveScopes(obsToken)).toEqual(['read']);
+    });
+
+    it('stores the receipt revision the database actually committed', async () => {
+      const applied = await request('POST', '/api/v1/access/set', adminToken, {
+        identity_id: 'target-agent',
+        grants: [{ scope: projectId, permissions: ['read'] }],
+        mode: 'exact',
+        request_id: 'r2-receipt-rev-1',
+      });
+      expect(applied.status).toBe(200);
+      expect(applied.body.outcome).toBe('applied');
+      const stored = await db.query<{ receipt: string }>(
+        'SELECT receipt FROM access_receipts WHERE actor_id = ? AND request_id = ?',
+        ['admin', 'r2-receipt-rev-1']);
+      const receipt = JSON.parse(stored[0].receipt);
+      const committed = await db.query<{ r: number }>(
+        'SELECT COALESCE(MAX(revision), 0) AS r FROM access_grants WHERE project_id = ? AND endpoint_id = ?',
+        [projectId, 'target-agent']);
+      expect(receipt.revision).toBe(Number(committed[0].r));
+      expect(receipt.revision).toBe(applied.body.revision);
+    });
+
+    it('intersects OAuth consent ceiling with canonical grants (B)', async () => {
+      // Read-only consent ceiling + canonical write grant = read only.
+      expect(effectiveConsentScopes(['read', 'write'], ['read'])).toEqual(['read']);
+      // No canonical rows: the legacy base is the ceiling's own RW subset.
+      expect(effectiveConsentScopes(null, ['read'])).toEqual(['read']);
+      expect(effectiveConsentScopes(null, ['read', 'write'])).toEqual(['read', 'write']);
+      // Canonical rows narrower than the ceiling stay unchanged.
+      expect(effectiveConsentScopes(['read'], ['read', 'write'])).toEqual(['read']);
+      // access-manage never leaks in through canonical grants.
+      expect(effectiveConsentScopes(['read', 'write', 'access-manage'], ['read', 'write']))
+        .toEqual(['read', 'write']);
     });
   });
 });

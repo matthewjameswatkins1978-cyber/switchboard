@@ -62,6 +62,19 @@ export async function resolveCanonicalAccess(
   return { scopes, steward: binding?.consent_status === 'consented' };
 }
 
+/**
+ * ACCESS-001-SWB-R2 (Latchkey review): effective OAuth rights are the
+ * owner-approved consent ceiling intersected with live canonical grant
+ * state. With no canonical rows the legacy base is the credential's own
+ * ordinary read/write subset (already within the ceiling); with canonical
+ * rows they govern but can never widen past the ceiling, so a read-only
+ * consent plus a write grant can never yield write.
+ */
+export function effectiveConsentScopes(canonicalScopes: string[] | null, ceiling: string[]): string[] {
+  const base = canonicalScopes ?? ceiling.filter((s) => s === 'read' || s === 'write');
+  return base.filter((s) => ceiling.includes(s));
+}
+
 export class AuthService {
   private db: DatabaseSession;
 
@@ -132,7 +145,16 @@ export class AuthService {
     } catch {
       scopes = row.scopes.split(',').map((s) => s.trim()).filter(Boolean);
     }
-    if (canonicalScopes !== null) scopes = canonicalScopes;
+    if (canonicalScopes !== null) {
+      // ACCESS-001-SWB-R2 (Latchkey review): canonical grants are the
+      // authoritative effective state but can never widen past the
+      // provisioning-time role invariant - a stale write grant row must
+      // not make an observer identity able to send. Role widening stays
+      // an explicit owner action.
+      scopes = row.role === 'observer'
+        ? canonicalScopes.filter((s) => s === 'read')
+        : canonicalScopes;
+    }
 
     // ACCESS-001-SWB: steward authority is a persisted OWNER-CONSENTED
     // binding (access_bindings), never a token claim. It only takes effect
@@ -730,18 +752,10 @@ export class AuthService {
    * restricted to the ordinary read/write vocabulary.
    */
   async resolveEffectiveScopes(projectId: string, endpointId: string): Promise<string[] | null> {
-    const rows = await this.db.query<{ scope: string; permissions: string }>(
-      `SELECT scope, permissions FROM access_grants WHERE project_id = ? AND endpoint_id = ?`,
-      [projectId, endpointId]
-    );
-    if (!rows.length) return null;
-    const union = new Set<string>();
-    for (const row of rows) {
-      let perms: string[] = [];
-      try { perms = JSON.parse(row.permissions); } catch { perms = []; }
-      for (const p of perms) if (p === 'read' || p === 'write') union.add(p);
-    }
-    return [...union].sort();
+    // ACCESS-001-SWB-R2 (Latchkey review): single source of truth - this
+    // method and the exported resolveCanonicalAccess() implemented the same
+    // union twice and could drift silently. Both now share one resolver.
+    return (await resolveCanonicalAccess(this.db, projectId, endpointId)).scopes;
   }
 
   /** Current canonical state for one identity: grants, revision, binding. */
@@ -929,7 +943,6 @@ export class AuthService {
     });
 
     const now = Date.now();
-    const nextRevision = state.revision + 1;
     let desired: Array<{ scope: string; permissions: string[] }>;
 
     if (op === 'access_revoke') {
@@ -992,6 +1005,28 @@ export class AuthService {
 
     const before = state.grants.map((g) => ({ scope: g.scope, permissions: g.permissions }));
 
+    // ACCESS-001-SWB-R2 (Latchkey review): the observer role is read-only by
+    // definition at provisioning time (assertScopesAllowedForRole). Access
+    // management must not be able to authorize writes for an observer
+    // identity - role widening stays an explicit owner action. Revoke and
+    // read-only narrowing remain allowed; a write grant is denied truthfully.
+    if (state.endpoint.role === 'observer' &&
+        desired.some((d) => d.permissions.includes('write'))) {
+      return {
+        request_id: input.requestId,
+        identity_id: input.identityId,
+        provider: 'switchboard',
+        actor_id: actor.endpointId,
+        before,
+        after: null,
+        revision: state.revision,
+        outcome: 'denied',
+        effective_verified: false,
+        binding_status: state.bindingStatus,
+        next_action: 'Observer identities are read-only by role; granting write requires an explicit owner role change',
+      };
+    }
+
     // Commit grants + revision + receipt atomically. On D1 the transaction
     // commits as one batch; a constraint failure maps against committed
     // state exactly like enrolment (a same-payload winner means replay).
@@ -1029,7 +1064,11 @@ export class AuthService {
       actor_id: actor.endpointId,
       before,
       after,
-      revision: nextRevision,
+      // ACCESS-001-SWB-R2 (Latchkey review): placeholder replaced inside the
+      // transaction with the revision the DATABASE actually committed; the
+      // pre-read nextRevision could lag under concurrency and a durable
+      // receipt must never name a revision that never existed.
+      revision: 0,
       outcome: 'applied',
       effective_verified: false, // verified by readback below, before returning
       binding_status: state.bindingStatus,
@@ -1040,9 +1079,6 @@ export class AuthService {
     const receiptSql =
       `INSERT INTO access_receipts (actor_id, request_id, operation, payload_hash, receipt, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`;
-    const receiptParams: unknown[] = [
-      actor.endpointId, input.requestId, op, payloadHash, JSON.stringify(receiptOut), now,
-    ];
     let receipt: Record<string, unknown>;
     try {
       receipt = await this.db.transaction(async (tx) => {
@@ -1063,8 +1099,21 @@ export class AuthService {
           }
         }
         for (const d of desired) await tx.execute(grantSql, grantParamsFor(d));
-        await tx.execute(receiptSql, receiptParams);
-        return receiptOut;
+        // ACCESS-001-SWB-R2 (Latchkey review): read the revision the
+        // database committed (MAX over the same identity) inside this same
+        // transaction and store THAT in the receipt.
+        const committedRows = await tx.query<{ r: number }>(
+          `SELECT COALESCE(MAX(revision), 0) AS r FROM access_grants WHERE project_id = ? AND endpoint_id = ?`,
+          [projectId, input.identityId],
+        );
+        const committed: Record<string, unknown> = {
+          ...receiptOut,
+          revision: committedRows[0] !== undefined ? Number(committedRows[0].r) : 0,
+        };
+        await tx.execute(receiptSql, [
+          actor.endpointId, input.requestId, op, payloadHash, JSON.stringify(committed), now,
+        ]);
+        return committed;
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

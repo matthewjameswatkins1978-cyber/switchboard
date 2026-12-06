@@ -1,5 +1,5 @@
 import { D1Adapter } from '../db/d1-adapter.js';
-import { AuthService, resolveCanonicalAccess } from '../auth/auth-service.js';
+import { AuthService, effectiveConsentScopes, resolveCanonicalAccess } from '../auth/auth-service.js';
 import { SwitchboardService } from '../core/service.js';
 import { createSwitchboardApp } from '../http/app.js';
 import { mountWebMcpRoutes } from '../mcp/mcp-web-handler.js';
@@ -39,7 +39,11 @@ function serveOAuth(
     // without touching the token, and ordinary grants can never
     // self-elevate: the ceiling is fixed at the consent screen.
     const ceiling = principal.scopes;
-    let scopes = canonical.scopes ?? ceiling.filter((s) => s === 'read' || s === 'write');
+    // ACCESS-001-SWB-R2 (Latchkey review): the contract here is an
+    // INTERSECTION - when canonical grant rows exist they replace the legacy
+    // base but must still be clamped to the owner-approved consent ceiling,
+    // so a read-only consent plus a write grant can never yield write.
+    let scopes = effectiveConsentScopes(canonical.scopes, ceiling);
     const stewardEffective = canonical.steward && ceiling.includes('access-manage');
     if (stewardEffective) scopes = [...new Set([...scopes, 'access-manage'])];
     principal = { ...principal, scopes, steward: stewardEffective };
