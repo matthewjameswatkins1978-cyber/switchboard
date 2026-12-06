@@ -45,28 +45,25 @@ describe.each([
       enrol(projectA, 'pi-race-001', token),
     ]);
 
-    const fulfilled = results.filter((r) => r.status === 'fulfilled') as PromiseFulfilledResult<
-      Awaited<ReturnType<AuthService['enrollEndpoint']>>
-    >[];
-    // Invariants independent of interleaving:
+    // R2 gate: idempotent replay is PROMISED, so every same-token attempt
+    // must SUCCEED — one 'enrolled' plus 'replayed' duplicates. A raw
+    // UNIQUE/CONSTRAINT rejection escaping to the caller is a defect.
+    expect(results.every((r) => r.status === 'fulfilled')).toBe(true);
+    expect(
+      (results as PromiseFulfilledResult<Awaited<ReturnType<AuthService['enrollEndpoint']>>>[])
+        .map((f) => f.value.status)
+        .sort()
+    ).toEqual(['enrolled', 'replayed', 'replayed']);
+
+    // Exactly one identity, one credential, and it authenticates.
     const endpoints = await db.query<{ id: string }[]>(`SELECT id FROM endpoints WHERE id = 'pi-race-001'`);
     expect(endpoints).toHaveLength(1);
     const creds = await db.query<{ token_hash: string }[]>(
       `SELECT token_hash FROM credentials WHERE endpoint_id = 'pi-race-001'`
     );
     expect(creds).toHaveLength(1);
-    for (const f of fulfilled) {
-      expect(['enrolled', 'replayed']).toContain(f.value.status);
-    }
-    // Exactly one committed enrolment exists and authenticates.
     const principal = await auth.authenticate(token);
     expect(principal.endpointId).toBe('pi-race-001');
-    // No rejected outcome may have left a partial state behind.
-    for (const r of results) {
-      if (r.status === 'rejected') {
-        expect(String(r.reason?.message ?? r.reason)).toMatch(/CONFLICT|already exists|UNIQUE|CONSTRAINT/i);
-      }
-    }
   });
 
   it('simultaneous same-key enrolments with different tokens: one winner, typed conflicts, no partial state', async () => {
@@ -91,31 +88,23 @@ describe.each([
     // a typed or constraint-mapped conflict — never a silent success.
     const fulfilled = results.filter((r) => r.status === 'fulfilled');
     expect(fulfilled.length).toBe(1);
+    // R2 gate: every loser must be a TYPED conflict. A raw UNIQUE/CONSTRAINT
+    // rejection escaping to the caller is a defect even for different tokens.
     for (const r of results) {
       if (r.status === 'rejected') {
         const err = r.reason as Error;
-        const isTyped = err instanceof SwitchboardError && err.code === 'CONFLICT';
-        const isMapped = /UNIQUE|CONSTRAINT/i.test(err.message);
-        expect(isTyped || isMapped).toBe(true);
+        expect(err instanceof SwitchboardError && err.code === 'CONFLICT').toBe(true);
       }
     }
 
-    // No partial state: the losing tokens committed NO credential rows.
-    const loserHashes = await Promise.all([tokenB, tokenC].map((t) => auth.hashForTest?.(t) ?? null));
-    void loserHashes;
-    const allCreds = await db.query<{ endpoint_id: string }[]>(`SELECT endpoint_id FROM credentials`);
-    const boundTokens = new Set(allCreds.map((c) => c.endpoint_id));
+    // No partial state: a losing token must never authenticate as ANY
+    // identity — no orphan credentials were committed for it.
     for (const t of [tokenB, tokenC]) {
-      const principalAttempt = await auth
+      const authOutcome = await auth
         .authenticate(t)
-        .then(() => 'authenticated')
+        .then((p) => p.endpointId)
         .catch(() => 'rejected');
-      // A loser token must never authenticate as ANY identity.
-      if (principalAttempt === 'authenticated') {
-        const p = await auth.authenticate(t);
-        expect(p.endpointId).toBe('pi-race-002'); // only tolerable if it actually won
-      }
-      void boundTokens;
+      expect(authOutcome === 'rejected' || authOutcome === 'pi-race-002').toBe(true);
     }
   });
 
