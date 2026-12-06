@@ -477,7 +477,10 @@ describe('Access management (ACCESS-001-SWB)', () => {
       expect(a.outcome).toBe('applied');
       expect(b.outcome).toBe('applied');
       // Serialized execution: distinct, monotonic revisions, no lost update.
-      expect((b.revision as number) - (a.revision as number)).toBe(1);
+      // R2 (Latchkey review): concurrent requests have no defined winner,
+      // so only the serialized-revision invariant is asserted, not the
+      // scheduling-dependent arrival order.
+      expect(Math.abs((b.revision as number) - (a.revision as number))).toBe(1);
       expect(a.revision as number).toBeGreaterThan(before.revision);
       expect(await effectiveScopes(targetToken)).toEqual(['read', 'write']);
       const state = await request('POST', '/api/v1/access/get', adminToken, { identity_id: 'target-agent' });

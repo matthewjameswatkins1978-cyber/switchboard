@@ -760,17 +760,22 @@ export class AuthService {
 
   /** Current canonical state for one identity: grants, revision, binding. */
   private async readAccessState(projectId: string, endpointId: string) {
-    const endpoint = await this.db.queryFirst<{ role: string; name: string }>(
+    return this.readAccessStateOf(this.db, projectId, endpointId);
+  }
+
+  /** ACCESS-001-SWB-R2: readAccessState against an explicit session (tx) handle. */
+  private async readAccessStateOf(session: DatabaseSession, projectId: string, endpointId: string) {
+    const endpoint = await session.queryFirst<{ role: string; name: string }>(
       `SELECT role, name FROM endpoints WHERE id = ? AND project_id = ?`,
       [endpointId, projectId]
     );
-    const grants = await this.db.query<{ scope: string; permissions: string; revision: number; updated_at: number }>(
+    const grants = await session.query<{ scope: string; permissions: string; revision: number; updated_at: number }>(
       `SELECT scope, permissions, revision, updated_at FROM access_grants
        WHERE project_id = ? AND endpoint_id = ? ORDER BY scope`,
       [projectId, endpointId]
     );
     const revision = grants.reduce((max, r) => Math.max(max, r.revision), 0);
-    const binding = await this.db.queryFirst<{ cred: number; state: string | null; consent: string | null }>(
+    const binding = await session.queryFirst<{ cred: number; state: string | null; consent: string | null }>(
       `SELECT
          (SELECT COUNT(*) FROM credentials WHERE endpoint_id = ? AND project_id = ? AND revoked = 0) AS cred,
          (SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?) AS state,
@@ -1057,22 +1062,6 @@ export class AuthService {
     ];
 
     const after = desired.map((d) => ({ scope: d.scope, permissions: d.permissions }));
-    const receiptOut = {
-      request_id: input.requestId,
-      identity_id: input.identityId,
-      provider: 'switchboard',
-      actor_id: actor.endpointId,
-      before,
-      after,
-      // ACCESS-001-SWB-R2 (Latchkey review): placeholder replaced inside the
-      // transaction with the revision the DATABASE actually committed; the
-      // pre-read nextRevision could lag under concurrency and a durable
-      // receipt must never name a revision that never existed.
-      revision: 0,
-      outcome: 'applied',
-      effective_verified: false, // verified by readback below, before returning
-      binding_status: state.bindingStatus,
-    };
     // ACCESS-001-SWB-R1: the expected_revision guard is checked FIRST in the
     // transaction (before any grant upsert can bump the revision); the
     // receipt insert itself is then unconditional inside the same tx.
@@ -1085,30 +1074,37 @@ export class AuthService {
         // ACCESS-001-SWB-R1: the receipt goes through the SAME transaction
         // handle as the grants, so receipt and mutation commit or roll back
         // together instead of the receipt leaking out via the outer session.
-        if (typeof input.expectedRevision === 'number') {
-          const rows = await tx.query<{ r: number }>(
-            `SELECT COALESCE(MAX(revision), 0) AS r FROM access_grants WHERE project_id = ? AND endpoint_id = ?`,
-            [projectId, input.identityId],
+        // ACCESS-001-SWB-R2 (Latchkey review): the committed state is read
+        // INSIDE the serialized transaction, so the guard and the receipt
+        // describe exactly the state this mutation is serialized against
+        // (the pre-transaction read above stays only for early no-op paths
+        // such as pending_binding and denied changes).
+        const txState = await this.readAccessStateOf(tx, projectId, input.identityId);
+        if (typeof input.expectedRevision === 'number' && txState.revision !== input.expectedRevision) {
+          throw new SwitchboardError(
+            'CONFLICT',
+            `expected_revision ${input.expectedRevision} no longer matches the committed revision`,
           );
-          const revisionNow = rows[0] !== undefined ? Number(rows[0].r) : 0;
-          if (revisionNow !== input.expectedRevision) {
-            throw new SwitchboardError(
-              'CONFLICT',
-              `expected_revision ${input.expectedRevision} no longer matches the committed revision`,
-            );
-          }
         }
         for (const d of desired) await tx.execute(grantSql, grantParamsFor(d));
-        // ACCESS-001-SWB-R2 (Latchkey review): read the revision the
-        // database committed (MAX over the same identity) inside this same
-        // transaction and store THAT in the receipt.
-        const committedRows = await tx.query<{ r: number }>(
-          `SELECT COALESCE(MAX(revision), 0) AS r FROM access_grants WHERE project_id = ? AND endpoint_id = ?`,
-          [projectId, input.identityId],
-        );
+        // ACCESS-001-SWB-R2 (Latchkey review): the receipt names the revision
+        // the database ACTUALLY committed for this request. Inside the
+        // serialized transaction every grant upsert bumps the identity's
+        // MAX(revision) by exactly one (the SQL computes it per statement),
+        // so the committed revision is deterministic and can never name a
+        // revision that never existed - the pre-read nextRevision could.
+        const committedRevision = txState.revision + desired.length;
         const committed: Record<string, unknown> = {
-          ...receiptOut,
-          revision: committedRows[0] !== undefined ? Number(committedRows[0].r) : 0,
+          request_id: input.requestId,
+          identity_id: input.identityId,
+          provider: 'switchboard',
+          actor_id: actor.endpointId,
+          before: txState.grants.map((g) => ({ scope: g.scope, permissions: g.permissions })),
+          after,
+          revision: committedRevision,
+          outcome: 'applied',
+          effective_verified: false, // verified by readback below, before returning
+          binding_status: txState.bindingStatus,
         };
         await tx.execute(receiptSql, [
           actor.endpointId, input.requestId, op, payloadHash, JSON.stringify(committed), now,
@@ -1150,6 +1146,10 @@ export class AuthService {
     // while real auth would disagree. A row superseded by a later authorized
     // change (higher revision) still counts as truthfully applied.
     const verified = await this.readAccessState(projectId, input.identityId);
+    // ACCESS-001-SWB-R2 (Latchkey review): verification compares against the
+    // in-transaction before-snapshot the receipt actually records, not the
+    // racy pre-transaction read.
+    const receiptBefore = receipt.before as Array<{ scope: string; permissions: string[] }>;
     const expectedAfter = receipt.after as Array<{ scope: string; permissions: string[] }>;
     const rowsOk = expectedAfter.every((d) => {
       const row = verified.grants.find((g) => g.scope === d.scope);
@@ -1163,8 +1163,8 @@ export class AuthService {
     // rows, or the legacy scopes when no canonical rows existed yet) so the
     // auth-consistency check proves added permissions are live and removed
     // permissions are really gone — including the legacy fallback.
-    const legacyBefore = before.length === 0 ? await this.legacyEffectiveScopes(projectId, input.identityId) : [];
-    const beforeMap = new Map(before.map((g) => [g.scope, g.permissions] as const));
+    const legacyBefore = receiptBefore.length === 0 ? await this.legacyEffectiveScopes(projectId, input.identityId) : [];
+    const beforeMap = new Map(receiptBefore.map((g) => [g.scope, g.permissions] as const));
     if (before.length === 0 && legacyBefore.length) beforeMap.set(projectId, legacyBefore);
     const addedPerms = new Set<string>();
     const removedPerms = new Set<string>();
