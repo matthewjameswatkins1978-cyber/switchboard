@@ -77,6 +77,45 @@ export const CreateEndpointSchema = z.object({
   id: IdSchema,
   name: z.string().min(1).max(128),
   role: EndpointRoleSchema.default('agent'),
+  /** ACCESS-001-SWB: never overwrite or resurrect an existing identity. */
+  create_only: z.boolean().optional(),
+});
+
+// ACCESS-001-SWB: conversational access administration payloads. No role or
+// arbitrary scopes are caller-selectable: permissions are a non-empty subset
+// of read/write, and the grant scope must equal the operator's own project.
+export const AccessGrantInputSchema = z.object({
+  scope: IdSchema,
+  permissions: z.array(z.enum(['read', 'write'])).min(1).max(2),
+});
+
+export const AccessSetSchema = z.object({
+  identity_id: IdSchema,
+  grants: z.array(AccessGrantInputSchema).max(8),
+  mode: z.enum(['exact', 'additive']).default('exact'),
+  request_id: z.string().min(1).max(128),
+  expected_revision: z.number().int().min(0).optional(),
+});
+
+export const AccessGetSchema = z.object({
+  identity_id: IdSchema,
+});
+
+export const AccessListSchema = z.object({
+  identity_id: IdSchema.optional(),
+});
+
+/** ACCESS-001-SWB: separate admin consent capability payload. */
+export const StewardConsentSchema = z.object({
+  identity_id: IdSchema,
+  request_id: z.string().min(1).max(128),
+});
+
+export const AccessRevokeSchema = z.object({
+  identity_id: IdSchema,
+  scope: IdSchema.optional(),
+  request_id: z.string().min(1).max(128),
+  expected_revision: z.number().int().min(0).optional(),
 });
 
 export const EnrolEndpointSchema = z.object({

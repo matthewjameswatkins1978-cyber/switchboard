@@ -31,7 +31,7 @@ export function mountMcpRoutes(
     }
 
     const transport = new SSEServerTransport('/mcp/messages', rawRes);
-    const mcpServer = createSwitchboardMcpServer(deps.service, principal);
+    const mcpServer = createSwitchboardMcpServer(deps.service, principal, { authService: deps.authService });
 
     activeTransports.set(transport.sessionId, { transport, server: mcpServer });
 

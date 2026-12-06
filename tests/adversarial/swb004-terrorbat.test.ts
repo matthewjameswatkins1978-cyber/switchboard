@@ -118,6 +118,10 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
       const binding = await runtime.getD1Database('DB');
       const migration = await fs.readFile('src/db/migrations/0001_initial_schema.sql', 'utf8');
       await binding.batch(migration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => binding.prepare(sql)));
+      // ACCESS-001-SWB: apply the access-grant migration so the worker
+      // sees the same schema as production (canonical grant + binding tables).
+      const accessMigration = await fs.readFile('src/db/migrations/0006_access_grants.sql', 'utf8');
+      await binding.batch(accessMigration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => binding.prepare(sql)));
       const database = new D1Adapter(binding);
       const auth = new AuthService(database);
       await auth.createProject(projectId, 'Lean sync fixture');
@@ -155,6 +159,10 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
       const binding = await runtime.getD1Database('DB');
       const migration = await fs.readFile('src/db/migrations/0001_initial_schema.sql', 'utf8');
       await binding.batch(migration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => binding.prepare(sql)));
+      // ACCESS-001-SWB: apply the access-grant migration so the worker
+      // sees the same schema as production (canonical grant + binding tables).
+      const accessMigration = await fs.readFile('src/db/migrations/0006_access_grants.sql', 'utf8');
+      await binding.batch(accessMigration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => binding.prepare(sql)));
       const database = new D1Adapter(binding);
       const auth = new AuthService(database);
       await auth.createProject(projectId, 'Housekeeping fixture');
@@ -651,7 +659,14 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
   it('validates schema and qualifies multi-client messaging through wrangler local Worker and D1 runtime', async () => {
     // 1. Ensure schema is self-contained and applied non-interactively
     execSync(
-      `npx wrangler d1 execute switchboard-db --local --file=src/db/migrations/0001_initial_schema.sql --yes`,
+      `npx wrangler d1 execute switchboard-db --local --file=src/db/migrations/0001_initial_schema.sql --yes
+     && npx wrangler d1 execute switchboard-db --local --file=src/db/migrations/0006_access_grants.sql --yes`,
+      { encoding: 'utf8', stdio: 'pipe', timeout: 60000 }
+    );
+    // ACCESS-001-SWB: separate sequential call - Windows cmd cannot chain
+    // a newline-joined && reliably under execSync.
+    execSync(
+      `npx wrangler d1 execute switchboard-db --local --file=src/db/migrations/0006_access_grants.sql --yes`,
       { encoding: 'utf8', stdio: 'pipe', timeout: 60000 }
     );
 

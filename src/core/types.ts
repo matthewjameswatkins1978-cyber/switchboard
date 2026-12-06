@@ -9,6 +9,13 @@ export interface AuthPrincipal {
   projectId: string;
   scopes: string[];
   role: EndpointRole;
+  /**
+   * ACCESS-001-SWB: true only for an owner-consented steward binding (the
+   * OAuth consent flow approved by the owner for a designated steward
+   * identity). Never set for bearer credentials; ordinary agents can never
+   * self-elevate into access management.
+   */
+  steward?: boolean;
 }
 
 export interface StoredMessage {

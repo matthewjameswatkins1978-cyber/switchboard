@@ -6,7 +6,10 @@ import { retireArbitraryExpiry } from './oauth-records.js';
 import type { OAuthRecordStore } from './oauth-records.js';
 import type { AuthPrincipal } from '../core/types.js';
 
-const endpointId = 'lucy-chat';
+// ACCESS-001-SWB: the OAuth-bound identity is explicit configuration,
+// not a hardcoded assumption. The binding is owner-approved at the consent
+// screen (owner passphrase) and revocable by withdrawing the binding.
+const endpointId = process.env.CHATGPT_OAUTH_ENDPOINT_ID ?? 'lucy-chat';
 const scope = 'switchboard';
 const routes = {
   mcp: '/mcp/chatgpt',
@@ -25,6 +28,8 @@ export interface ChatGptOAuthEnv {
   CHATGPT_OAUTH_PROJECT?: string;
   CHATGPT_OAUTH_REDIRECTS?: string;
   CHATGPT_OAUTH_OWNER_HASH?: string;
+  /** ACCESS-001-SWB: explicit owner-approved identity binding for the ChatGPT OAuth surface. */
+  CHATGPT_OAUTH_ENDPOINT_ID?: string;
   OAUTH_KV?: unknown;
   CHATGPT_OAUTH_STATE?: DurableObjectNamespace;
   CHATGPT_OAUTH_DISABLED?: string;

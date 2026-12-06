@@ -1,5 +1,5 @@
 import { D1Adapter } from '../db/d1-adapter.js';
-import { AuthService } from '../auth/auth-service.js';
+import { AuthService, resolveCanonicalAccess } from '../auth/auth-service.js';
 import { SwitchboardService } from '../core/service.js';
 import { createSwitchboardApp } from '../http/app.js';
 import { mountWebMcpRoutes } from '../mcp/mcp-web-handler.js';
@@ -26,6 +26,12 @@ function serveOAuth(
   service: SwitchboardService, routedThroughState = false,
 ) {
   return routeChatGptOAuth(request, env, ctx, async (req, principal) => {
+    // ACCESS-001-SWB: OAuth-bound identities are subject to the same
+    // canonical per-request grant enforcement as bearer credentials. A
+    // narrowed or revoked grant applies to the next OAuth request without
+    // touching the token; legacy scopes apply only until a grant exists.
+    const canonical = await resolveCanonicalAccess(db, principal.projectId, principal.endpointId);
+    if (canonical.scopes !== null) principal = { ...principal, scopes: canonical.scopes, steward: canonical.steward };
     if (isPausedSetting(env.SWITCHBOARD_PAUSED)) {
       return new Response(null, { status: 503, headers: { 'Retry-After': '120' } });
     }

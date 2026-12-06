@@ -59,6 +59,10 @@ beforeAll(async () => {
   const d1 = await runtime.getD1Database('DB');
   const migration = readFileSync('src/db/migrations/0001_initial_schema.sql', 'utf8');
   await d1.batch(migration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => d1.prepare(sql)));
+  // ACCESS-001-SWB: apply the access-grant migration so the OAuth path
+  // sees the same schema as production (canonical grant + binding tables).
+  const accessMigration = readFileSync('src/db/migrations/0006_access_grants.sql', 'utf8');
+  await d1.batch(accessMigration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => d1.prepare(sql)));
   const db = new D1Adapter(d1);
   const auth = new AuthService(db);
   await auth.registerEndpoint('fictional-workshop', 'lucy-chat', 'Lucy');
