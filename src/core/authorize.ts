@@ -11,11 +11,16 @@ import { SwitchboardError } from './errors.js';
  *             import-side sync sections, suspend/self operations, rotate)
  * - dispatch: reserved for future agent-dispatch operations (no server op
  *             requires it yet; declared so new ops choose explicitly)
+ * - enroll:   machine-enroller authority (SWB-ENROL-001): may create NEW
+ *             agent endpoints in its own project with fixed [read, write]
+ *             scopes. Never implies admin and grants no access to existing
+ *             identities.
+ *             requires it yet; declared so new ops choose explicitly)
  * - admin:    reserved marker for administrative scope; the admin ROLE
  *             remains the gate for admin operations (compatibility: existing
  *             admin credentials carry read+write)
  */
-export const SCOPES = ['read', 'write', 'dispatch', 'admin'] as const;
+export const SCOPES = ['read', 'write', 'dispatch', 'admin', 'enroll'] as const;
 export type Scope = (typeof SCOPES)[number];
 
 /**
@@ -63,6 +68,11 @@ export const OP_SCOPES: Record<string, Scope> = {
   housekeeping: 'admin',
   rotateToken: 'admin',
   registerEndpoint: 'admin',
+  // Machine enroller (SWB-ENROL-001): creates NEW agent identities in the
+  // caller's own project with fixed [read, write] scopes. Deliberately not
+  // admin: the enroller can never touch existing identities, mint admin
+  // scopes, or cross projects.
+  enrollAgent: 'enroll',
   // Reserved declaration, not an enforced gate: revokeToken takes no
   // principal and has no transport exposure (no route or MCP tool calls
   // it), so there is no call site to gate. Any future exposure MUST call

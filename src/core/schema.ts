@@ -79,6 +79,13 @@ export const CreateEndpointSchema = z.object({
   role: EndpointRoleSchema.default('agent'),
 });
 
+export const EnrolEndpointSchema = z.object({
+  id: IdSchema,
+  name: z.string().min(1).max(128),
+  // Client-generated bearer credential; hashed at rest, never logged.
+  token: z.string().min(16).max(256),
+});
+
 export const CreateChannelSchema = z.object({
   id: IdSchema,
   name: z.string().min(1).max(128),

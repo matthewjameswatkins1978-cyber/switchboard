@@ -10,6 +10,7 @@ import {
   MAX_BODY_BYTES,
   MAX_BATCH_MESSAGES,
   CreateEndpointSchema,
+  EnrolEndpointSchema,
   CreateChannelSchema,
 } from '../core/schema.js';
 import type { AuthPrincipal } from '../core/types.js';
@@ -405,6 +406,26 @@ export function createSwitchboardApp(deps: AppDependencies) {
       body.expiresInMs
     );
     return c.json({ endpointId: body.endpointId, status: 'issued' }, 201);
+  });
+
+  // SWB-ENROL-001: machine-enroller authority. A credential carrying the
+  // 'enroll' scope may create NEW agent endpoints in its own project with a
+  // client-generated token at fixed ['read','write'] scopes. Never admin:
+  // existing identities are untouched (CONFLICT), scopes are not caller
+  // selectable, no expiry is set, and the presented token is only ever
+  // hashed (never logged, never returned).
+  app.post('/api/v1/enrol', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireOp(principal, 'enrollAgent');
+    const body = await c.req.json();
+    const parsed = EnrolEndpointSchema.parse(body);
+    const result = await auth.enrollEndpoint(
+      principal.projectId,
+      parsed.id,
+      parsed.name,
+      parsed.token
+    );
+    return c.json(result, result.status === 'replayed' ? 200 : 201);
   });
 
   // Credential rotation: self-service is least-privilege, admin retains full

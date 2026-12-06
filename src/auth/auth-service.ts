@@ -173,6 +173,94 @@ export class AuthService {
     });
   }
 
+  /**
+   * SWB-ENROL-001: machine-enroller authority. Creates a NEW agent endpoint
+   * in the enroller's own project with a client-generated credential at
+   * fixed ['read','write'] scopes, no expiry. Semantics:
+   * - Existing endpoint ids are never touched or rotated (CONFLICT); the
+   *   enroller cannot impersonate or re-key an existing identity.
+   * - Idempotent replay: re-presenting the SAME token hash for an endpoint
+   *   it already enrolled succeeds with status 'replayed' (lost-response
+   *   recovery); a DIFFERENT token for an existing endpoint is CONFLICT.
+   * - Atomic: endpoint + status + credential commit in one transaction, so
+   *   concurrent starts cannot create duplicate identities or half-states.
+   * - The token secret never originates server-side, so no committed
+   *   enrolment can orphan an unrecoverable credential.
+   */
+  async enrollEndpoint(
+    projectId: string,
+    endpointId: string,
+    name: string,
+    rawToken: string
+  ): Promise<{ endpointId: string; projectId: string; role: 'agent'; scopes: string[]; status: 'enrolled' | 'replayed' }> {
+    // Pi endpoint namespace (SWB-ENROL-001): the enroller may only mint
+    // identities under the reserved 'pi-' prefix in its own project.
+    if (!/^pi-[a-zA-Z0-9_\-.:]+$/.test(endpointId)) {
+      throw new SwitchboardError(
+        'INVALID_INPUT',
+        `Endpoint id '${endpointId}' is outside the 'pi-' enrolment namespace`
+      );
+    }
+    const tokenHash = await sha256(rawToken);
+    const now = Date.now();
+    const scopes = ['read', 'write'];
+    let status: 'enrolled' | 'replayed' = 'enrolled';
+
+    await this.db.transaction(async (tx) => {
+      const existingEndpoint = await tx.queryFirst<{ id: string; role: string }>(
+        `SELECT id, role FROM endpoints WHERE id = ? AND project_id = ?`,
+        [endpointId, projectId]
+      );
+
+      if (existingEndpoint) {
+        // Replay check BEFORE any conflict: only the exact credential this
+        // enroller previously bound may re-state the enrolment.
+        const existingCred = await tx.queryFirst<{
+          endpoint_id: string;
+          project_id: string;
+          revoked: number;
+          scopes: string;
+        }>(
+          `SELECT endpoint_id, project_id, revoked, scopes FROM credentials WHERE token_hash = ?`,
+          [tokenHash]
+        );
+        if (
+          existingCred &&
+          existingCred.endpoint_id === endpointId &&
+          existingCred.project_id === projectId &&
+          existingCred.revoked === 0 &&
+          existingCred.scopes === JSON.stringify(scopes)
+        ) {
+          status = 'replayed';
+          return;
+        }
+        throw new SwitchboardError(
+          'CONFLICT',
+          `Endpoint '${endpointId}' already exists in project '${projectId}'; enrolment never mutates existing identities`
+        );
+      }
+
+      await tx.execute(
+        `INSERT INTO endpoints (id, project_id, name, role, created_at)
+         VALUES (?, ?, ?, 'agent', ?)`,
+        [endpointId, projectId, name, now]
+      );
+      await tx.execute(
+        `INSERT INTO endpoint_status
+         (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
+         VALUES (?, ?, 'available', 'Enrolled by machine enroller', 1, ?, ?, ?)`,
+        [endpointId, projectId, now, now, endpointId]
+      );
+      await tx.execute(
+        `INSERT INTO credentials (token_hash, endpoint_id, project_id, scopes, expires_at, revoked, created_at)
+         VALUES (?, ?, ?, ?, NULL, 0, ?)`,
+        [tokenHash, endpointId, projectId, JSON.stringify(scopes), now]
+      );
+    });
+
+    return { endpointId, projectId, role: 'agent', scopes, status };
+  }
+
   async issueToken(
     projectId: string,
     endpointId: string,
