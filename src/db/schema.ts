@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(project_id, thread_id);
 CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(project_id, reply_to_id);
 
+-- SWB-EFFICIENCY-001: reconciliation of the 5 Dec UTC live staging hotfix
+-- (same names/columns as migration 0006; additive and idempotent).
+CREATE INDEX IF NOT EXISTS idx_messages_project_id
+  ON messages(project_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_project_created_at
+  ON messages(project_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS message_deliveries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id TEXT NOT NULL REFERENCES projects(id),
@@ -143,6 +150,11 @@ CREATE TABLE IF NOT EXISTS archived_deliveries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_archived_deliveries_recipient_seq ON archived_deliveries(project_id, recipient_id, sequence);
+
+-- SWB-EFFICIENCY-001: reconciliation of the 5 Dec UTC live staging hotfix
+-- (same name/columns as migration 0006; additive and idempotent).
+CREATE INDEX IF NOT EXISTS idx_archived_messages_project_id
+  ON archived_messages(project_id, id);
 
 CREATE TABLE IF NOT EXISTS endpoint_sequences (
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

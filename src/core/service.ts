@@ -982,7 +982,7 @@ export class SwitchboardService {
          ON d.project_id = m.project_id AND d.sender_id = m.sender_id AND d.message_id = m.id
          AND d.recipient_id = ?
        WHERE m.project_id = ? AND (m.thread_id = ? OR m.id = ?)
-       ORDER BY m.created_at ASC
+       ORDER BY m.created_at ASC, m.internal_id ASC
        LIMIT ?`,
       [principal.endpointId, principal.projectId, threadId, threadId, limit]
     );
@@ -1158,7 +1158,7 @@ export class SwitchboardService {
        LEFT JOIN message_deliveries d
          ON d.project_id = m.project_id AND d.sender_id = m.sender_id AND d.message_id = m.id
        WHERE m.project_id = ?
-       ORDER BY m.created_at DESC
+       ORDER BY m.created_at DESC, m.internal_id DESC
        LIMIT 20`,
       [principal.projectId]
     );
