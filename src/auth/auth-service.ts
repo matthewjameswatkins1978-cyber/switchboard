@@ -948,90 +948,78 @@ export class AuthService {
     });
 
     const now = Date.now();
-    let desired: Array<{ scope: string; permissions: string[] }>;
 
-    if (op === 'access_revoke') {
-      // Revoke selected scopes with exact desired remaining set semantics:
-      // a scope argument removes that one grant; no scope argument removes
-      // ALL ordinary grants for the identity.
-      const scopeArg = input.scope ?? null;
-      if (scopeArg !== null && scopeArg !== projectId) {
-        throw new SwitchboardError(
-          'FORBIDDEN',
-          `Revoke scope '${scopeArg}' is outside the operator's authorized scope '${projectId}'`,
-        );
-      }
-      desired = state.grants
-        .filter((g) => (scopeArg === null ? true : g.scope === scopeArg))
-        .map((g) => ({ scope: g.scope, permissions: [] }))
-        .concat(scopeArg !== null && !state.grants.some((g) => g.scope === scopeArg)
-          ? [{ scope: scopeArg, permissions: [] }]
-          : []);
-      // ACCESS-001-SWB-R1: a revoke on a legacy identity (no canonical rows
-      // yet) or a revoke that empties the grant set must still persist a
-      // canonical tombstone, otherwise the absent rows silently fall back to
-      // legacy credential scopes and the revoked identity keeps its access.
-      if (desired.length === 0) {
-        desired.push({ scope: projectId, permissions: [] });
-      }
-    } else if ((input.mode ?? 'exact') === 'additive') {
-      desired = [...state.grants.map((g) => ({ scope: g.scope, permissions: [...g.permissions] }))];
-      // ACCESS-001-SWB-R1: additive migration of a legacy identity preserves
-      // the legacy read/write permissions it already exercises; the merge
-      // below can only widen from there, never silently narrow.
-      if (desired.length === 0) {
-        const legacy = await this.legacyEffectiveScopes(projectId, input.identityId);
-        if (legacy.length) desired.push({ scope: projectId, permissions: [...legacy] });
-      }
-      for (const g of normalizedGrants) {
-        const existing = desired.find((d) => d.scope === g.scope);
-        if (existing) {
-          existing.permissions = [...new Set([...existing.permissions, ...g.permissions])].sort();
-        } else {
-          desired.push({ scope: g.scope, permissions: [...g.permissions] });
+    // Reconcile the request against a SUPPLIED snapshot rather than the
+    // pre-transaction read. Every CAS retry passes the snapshot it is about to
+    // guard, so the grants written and the receipt's before/after can never
+    // describe a view older than the one the batch commits against - a retry
+    // reusing a stale reconciliation could otherwise overwrite permissions a
+    // concurrent additive request had just committed.
+    const reconcile = async (
+      snapshot: { grants: Array<{ scope: string; permissions: string[] }> },
+    ): Promise<Array<{ scope: string; permissions: string[] }>> => {
+      let wanted: Array<{ scope: string; permissions: string[] }>;
+      if (op === 'access_revoke') {
+        // Revoke selected scopes with exact desired remaining set semantics:
+        // a scope argument removes that one grant; no scope argument removes
+        // ALL ordinary grants for the identity.
+        const scopeArg = input.scope ?? null;
+        if (scopeArg !== null && scopeArg !== projectId) {
+          throw new SwitchboardError(
+            'FORBIDDEN',
+            `Revoke scope '${scopeArg}' is outside the operator's authorized scope '${projectId}'`,
+          );
         }
+        wanted = snapshot.grants
+          .filter((g) => (scopeArg === null ? true : g.scope === scopeArg))
+          .map((g) => ({ scope: g.scope, permissions: [] as string[] }))
+          .concat(scopeArg !== null && !snapshot.grants.some((g) => g.scope === scopeArg)
+            ? [{ scope: scopeArg, permissions: [] as string[] }]
+            : []);
+        // ACCESS-001-SWB-R1: a revoke on a legacy identity (no canonical rows
+        // yet) or a revoke that empties the grant set must still persist a
+        // canonical tombstone, otherwise the absent rows silently fall back to
+        // legacy credential scopes and the revoked identity keeps its access.
+        if (wanted.length === 0) {
+          wanted.push({ scope: projectId, permissions: [] });
+        }
+        return wanted;
       }
-    } else {
+      if ((input.mode ?? 'exact') === 'additive') {
+        wanted = snapshot.grants.map((g) => ({ scope: g.scope, permissions: [...g.permissions] }));
+        // ACCESS-001-SWB-R1: additive migration of a legacy identity preserves
+        // the legacy read/write permissions it already exercises; the merge
+        // below can only widen from there, never silently narrow.
+        if (wanted.length === 0) {
+          const legacy = await this.legacyEffectiveScopes(projectId, input.identityId);
+          if (legacy.length) wanted.push({ scope: projectId, permissions: [...legacy] });
+        }
+        for (const g of normalizedGrants) {
+          const existing = wanted.find((d) => d.scope === g.scope);
+          if (existing) {
+            existing.permissions = [...new Set([...existing.permissions, ...g.permissions])].sort();
+          } else {
+            wanted.push({ scope: g.scope, permissions: [...g.permissions] });
+          }
+        }
+        return wanted;
+      }
       // Exact mode: zero-permission tombstone rows preserve the canonical
       // state for removed scopes, so revocation can never silently fall
       // back to legacy credential scopes.
-      desired = [...normalizedGrants];
-      for (const g of state.grants) {
-        if (!desired.some((d) => d.scope === g.scope)) {
-          desired.push({ scope: g.scope, permissions: [] });
+      wanted = [...normalizedGrants];
+      for (const g of snapshot.grants) {
+        if (!wanted.some((d) => d.scope === g.scope)) {
+          wanted.push({ scope: g.scope, permissions: [] });
         }
       }
       // ACCESS-001-SWB-R1: an exact empty set on a legacy identity must
       // persist a canonical tombstone, or legacy credential scopes survive.
-      if (desired.length === 0) {
-        desired.push({ scope: projectId, permissions: [] });
+      if (wanted.length === 0) {
+        wanted.push({ scope: projectId, permissions: [] });
       }
-    }
-
-    const before = state.grants.map((g) => ({ scope: g.scope, permissions: g.permissions }));
-
-    // ACCESS-001-SWB-R2 (Latchkey review): the observer role is read-only by
-    // definition at provisioning time (assertScopesAllowedForRole). Access
-    // management must not be able to authorize writes for an observer
-    // identity - role widening stays an explicit owner action. Revoke and
-    // read-only narrowing remain allowed; a write grant is denied truthfully.
-    if (state.endpoint.role === 'observer' &&
-        desired.some((d) => d.permissions.includes('write'))) {
-      return {
-        request_id: input.requestId,
-        identity_id: input.identityId,
-        provider: 'switchboard',
-        actor_id: actor.endpointId,
-        before,
-        after: null,
-        revision: state.revision,
-        outcome: 'denied',
-        effective_verified: false,
-        binding_status: state.bindingStatus,
-        next_action: 'Observer identities are read-only by role; granting write requires an explicit owner role change',
-      };
-    }
-
+      return wanted;
+    };
     // Commit grants + revision + receipt atomically. On D1 the transaction
     // commits as one batch; a constraint failure maps against committed
     // state exactly like enrolment (a same-payload winner means replay).
@@ -1061,7 +1049,6 @@ export class AuthService {
       projectId, input.identityId, now, actor.endpointId,
     ];
 
-    const after = desired.map((d) => ({ scope: d.scope, permissions: d.permissions }));
     // ACCESS-001-SWB-R1: the expected_revision guard is checked FIRST in the
     // transaction (before any grant upsert can bump the revision); the
     // receipt insert itself is then unconditional inside the same tx.
@@ -1097,13 +1084,46 @@ export class AuthService {
       // so the only correct move is to recompute from committed state rather
       // than widen the transaction.
       const txState = await this.readAccessState(projectId, input.identityId);
+      // A replay of a request that already committed returns its ORIGINAL
+      // receipt, even when a later change has since moved the revision:
+      // the durable duplicate is the truth, and reporting it as a stale
+      // conflict would make an idempotent retry look like a failure. This is
+      // checked before the expected_revision rejection, on every attempt.
+      const duplicate = await this.priorReceipt(actor.endpointId, input.requestId, payloadHash);
+      if (duplicate) return { ...duplicate.receipt, replay: true };
       if (typeof input.expectedRevision === 'number' && txState.revision !== input.expectedRevision) {
         throw new SwitchboardError(
           'CONFLICT',
           `expected_revision ${input.expectedRevision} no longer matches the committed revision`,
         );
       }
+      // Desired state is reconciled from THIS snapshot, the same one the CAS
+      // below guards, so a retry can never apply permissions derived from a
+      // stale view over a concurrent writer's fresh rows.
+      const desired = await reconcile(txState);
+      // ACCESS-001-SWB-R2 (Latchkey review): the observer role is read-only by
+      // definition at provisioning time (assertScopesAllowedForRole). Access
+      // management must not be able to authorize writes for an observer
+      // identity - role widening stays an explicit owner action. Revoke and
+      // read-only narrowing remain allowed; a write grant is denied truthfully.
+      if (txState.endpoint?.role === 'observer' &&
+          desired.some((d) => d.permissions.includes('write'))) {
+        return {
+          request_id: input.requestId,
+          identity_id: input.identityId,
+          provider: 'switchboard',
+          actor_id: actor.endpointId,
+          before: txState.grants.map((g) => ({ scope: g.scope, permissions: g.permissions })),
+          after: null,
+          revision: txState.revision,
+          outcome: 'denied',
+          effective_verified: false,
+          binding_status: txState.bindingStatus,
+          next_action: 'Observer identities are read-only by role; granting write requires an explicit owner role change',
+        };
+      }
       const observedRevision = txState.revision;
+      const after = desired.map((d) => ({ scope: d.scope, permissions: d.permissions }));
       // The CAS is what makes this exact: the batch only commits if
       // observedRevision was still the committed revision at execution time,
       // and each grant upsert bumps MAX(revision) by exactly one, so the
@@ -1134,6 +1154,14 @@ export class AuthService {
         break;
       } catch (err) {
         if (casAbort(err)) {
+          // LATCHKEY-SWB-LOCAL-ACCEPT: a lost CAS is checked for a committed
+          // duplicate BEFORE it is called a stale conflict. If this exact
+          // (actor, request_id, payload) already committed - the concurrent
+          // twin of an idempotent retry - the durable receipt is the truth and
+          // returning it is correct; only a genuinely different request with a
+          // stale expectation is a conflict.
+          const lostTo = await this.priorReceipt(actor.endpointId, input.requestId, payloadHash);
+          if (lostTo) return { ...lostTo.receipt, replay: true };
           // A caller-supplied expectation is a promise about committed state;
           // losing that race is a typed conflict, never a silent retry.
           if (typeof input.expectedRevision === 'number') {
@@ -1204,7 +1232,7 @@ export class AuthService {
     // permissions are really gone — including the legacy fallback.
     const legacyBefore = receiptBefore.length === 0 ? await this.legacyEffectiveScopes(projectId, input.identityId) : [];
     const beforeMap = new Map(receiptBefore.map((g) => [g.scope, g.permissions] as const));
-    if (before.length === 0 && legacyBefore.length) beforeMap.set(projectId, legacyBefore);
+    if (receiptBefore.length === 0 && legacyBefore.length) beforeMap.set(projectId, legacyBefore);
     const addedPerms = new Set<string>();
     const removedPerms = new Set<string>();
     for (const d of expectedAfter) {

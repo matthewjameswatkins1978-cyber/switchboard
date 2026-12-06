@@ -325,3 +325,115 @@ describe('D1 forced overlap (the defect this assignment is about)', () => {
     expect(receipts.some((r) => r.outcome === 'applied')).toBe(true);
   }, 120_000);
 });
+
+type PairRequest = {
+  requestId: string;
+  mode?: 'exact' | 'additive';
+  grants: Array<{ scope: string; permissions: string[] }>;
+  expected?: number;
+};
+
+/**
+ * Forced-overlap pair with caller-chosen semantics, used for the two cases
+ * LATCHKEY-SWB-LOCAL-ACCEPT named: concurrent ADDITIVE grants must union
+ * (a retry must not overwrite a winner's fresh rows with a stale
+ * reconciliation), and an identical duplicate request must replay its
+ * original receipt rather than be rejected as a stale conflict.
+ */
+async function forcedPair(projectId: string, a: PairRequest, b: PairRequest): Promise<{
+  responses: Array<Record<string, unknown>>;
+  stored: Array<Record<string, unknown>>;
+  rows: Array<{ scope: string; permissions: string; revision: number }>;
+  committed: number;
+}> {
+  const real = d1 as unknown as D1DatabaseLike;
+  const bootstrap = new AuthService(new D1Adapter(real));
+  await bootstrap.createProject(projectId, projectId);
+  // Endpoint ids are globally unique, so they must be project-scoped or the
+  // second forced project's registration collides with the first and the
+  // target silently reads as an unbound identity.
+  const adminId = projectId + '-admin';
+  const targetId = projectId + '-target';
+  await bootstrap.registerEndpoint(projectId, adminId, 'Forced Admin', 'admin');
+  await bootstrap.registerEndpoint(projectId, targetId, 'Forced Target', 'agent');
+  const actor: AuthPrincipal = {
+    endpointId: adminId, projectId, scopes: ['read', 'write', 'admin'], role: 'admin',
+  } as AuthPrincipal;
+
+  const gate = oneShotBarrier(2);
+  const gated: D1DatabaseLike = {
+    prepare: (query: string) => real.prepare(query),
+    batch: async (statements) => { await gate(); return real.batch(statements); },
+    exec: (sql: string) => real.exec(sql),
+  };
+  const call = (req: PairRequest) => new AuthService(new D1Adapter(gated)).accessSet(actor, {
+    requestId: req.requestId,
+    identityId: targetId,
+    mode: req.mode ?? 'exact',
+    grants: req.grants,
+    ...(req.expected === undefined ? {} : { expectedRevision: req.expected }),
+  });
+  const responses = await Promise.all([call(a), call(b)]);
+
+  const probe = new D1Adapter(real);
+  const rows = await probe.query<{ scope: string; permissions: string; revision: number }>(
+    `SELECT scope, permissions, revision FROM access_grants WHERE project_id = ? AND endpoint_id = ? ORDER BY scope`,
+    [projectId, targetId],
+  );
+  const maxRow = await probe.queryFirst<{ r: number }>(
+    `SELECT COALESCE(MAX(revision), 0) AS r FROM access_grants WHERE project_id = ? AND endpoint_id = ?`,
+    [projectId, targetId],
+  );
+  // Scope to this pair's request ids: fp-admin is reused across forced
+  // projects, so an actor-only filter would fold in earlier runs' receipts.
+  const stored = await probe.query<{ receipt: string }>(
+    `SELECT receipt FROM access_receipts WHERE actor_id = ? AND request_id IN (?, ?) ORDER BY request_id`,
+    [adminId, a.requestId, b.requestId],
+  );
+  return {
+    responses,
+    stored: stored.map((s) => JSON.parse(s.receipt) as Record<string, unknown>),
+    rows,
+    committed: Number(maxRow?.r ?? 0),
+  };
+}
+
+describe('D1 forced overlap: additive union and duplicate replay', () => {
+  it('unions concurrent additive grants instead of overwriting with a stale reconciliation', async () => {
+    const { stored, rows, committed } = await forcedPair('forced-union',
+      { requestId: 'union-a', mode: 'additive', grants: [{ scope: 'forced-union', permissions: ['read'] }] },
+      { requestId: 'union-b', mode: 'additive', grants: [{ scope: 'forced-union', permissions: ['write'] }] },
+    );
+    // Both effects must survive: a retry that reused a pre-loop reconciliation
+    // would apply ['write'] over the winner's ['read'] and silently drop it.
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0].permissions)).toEqual(['read', 'write']);
+    // Two distinct requests, two revisions, and the newest row is the committed one.
+    expect(stored).toHaveLength(2);
+    const revisions = stored.map((r) => Number(r.revision)).sort((x, y) => x - y);
+    expect(revisions[1] - revisions[0]).toBe(1);
+    expect(revisions[1]).toBe(committed);
+    expect(Number(rows[0].revision)).toBe(committed);
+  }, 120_000);
+
+  it('replays an identical duplicate instead of reporting a stale conflict', async () => {
+    // Identical request_id and payload with an explicit expectation: whoever
+    // loses the race must return the winner's committed receipt, because a
+    // durable duplicate is the truth and making it look like a conflict would
+    // turn a safe retry into an apparent failure.
+    const { responses, stored, committed } = await forcedPair('forced-dup',
+      { requestId: 'dup-same', grants: [{ scope: 'forced-dup', permissions: ['read'] }], expected: 0 },
+      { requestId: 'dup-same', grants: [{ scope: 'forced-dup', permissions: ['read'] }], expected: 0 },
+    );
+    expect(responses).toHaveLength(2);
+    // One receipt only: the duplicate never minted a second revision.
+    expect(stored).toHaveLength(1);
+    expect(committed).toBe(1);
+    const revisions = stored.map((r) => Number(r.revision));
+    expect(revisions).toEqual([1]);
+    for (const response of responses) {
+      expect(Number(response.revision)).toBe(1);
+    }
+    expect(responses.some((r) => r.replay === true)).toBe(true);
+  }, 120_000);
+});
