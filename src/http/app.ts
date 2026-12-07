@@ -17,6 +17,7 @@ import {
   AccessListSchema,
   AccessRevokeSchema,
   StewardConsentSchema,
+  EnrolmentElectionSchema,
 } from '../core/schema.js';
 import type { AuthPrincipal } from '../core/types.js';
 import { acceptsProtocol, PROTOCOL_HEADER, PROTOCOL_INFO } from '../operations/control.js';
@@ -421,11 +422,16 @@ export function createSwitchboardApp(deps: AppDependencies) {
   // hashed (never logged, never returned).
   app.post('/api/v1/enrol', async (c) => {
     const principal = await requirePrincipal(c);
-    requireOp(principal, 'enrollAgent');
+    // SWB-ENROL-002: dual authority, resolved in the domain layer from durable
+    // state inside the enrolment transaction — the issued 'enroll' scope, or
+    // an active owner election for THIS authenticated endpoint. requireOp
+    // alone would wrongly exclude a legitimately elected enroller, and no
+    // body-supplied identity is ever consulted.
+    await auth.requireEnrolAuthority(principal);
     const body = await c.req.json();
     const parsed = EnrolEndpointSchema.parse(body);
     const result = await auth.enrollEndpoint(
-      principal.projectId,
+      principal,
       parsed.id,
       parsed.name,
       parsed.token
@@ -529,6 +535,32 @@ export function createSwitchboardApp(deps: AppDependencies) {
     requireAdmin(principal, 'clearStewardConsent');
     requireOp(principal, 'clearStewardConsent');
     return c.json(await auth.clearStewardConsent(principal, c.req.param('id')), 200);
+  });
+
+  // SWB-ENROL-002: separate owner enrolment election. Same admin-credential
+  // approval surface as steward consent, but its own bit: recording it never
+  // sets steward consent, holding steward consent never yields enrolment
+  // authority, and it stays in force until explicitly withdrawn.
+  app.post('/api/v1/admin/access/enrolment-election', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireAdmin(principal, 'electEnrolment');
+    requireOp(principal, 'electEnrolment');
+    const body = await c.req.json();
+    const parsed = EnrolmentElectionSchema.parse(body);
+    return c.json(
+      await auth.electEnrolment(principal, {
+        identityId: parsed.identity_id,
+        requestId: parsed.request_id,
+      }),
+      200
+    );
+  });
+
+  app.delete('/api/v1/admin/access/enrolment-election/:id', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireAdmin(principal, 'clearEnrolmentElection');
+    requireOp(principal, 'clearEnrolmentElection');
+    return c.json(await auth.clearEnrolmentElection(principal, c.req.param('id')), 200);
   });
 
   // =========================================================================

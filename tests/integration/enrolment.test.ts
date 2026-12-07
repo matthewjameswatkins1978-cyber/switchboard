@@ -106,7 +106,8 @@ describe('Machine enrolment (SWB-ENROL-001)', () => {
 
     // Concurrent-start style replay via the raw service (another in-flight
     // attempt after the first committed).
-    const replay = await authService.enrollEndpoint(projectId, 'pi-host-b-001', 'X', token);
+    const enroller = await authService.authenticate(enrollerToken);
+    const replay = await authService.enrollEndpoint(enroller, 'pi-host-b-001', 'X', token);
     expect(replay.status).toBe('replayed');
 
     // A DIFFERENT token for the same existing id is a permanent conflict —
@@ -168,10 +169,11 @@ describe('Machine enrolment (SWB-ENROL-001)', () => {
 
   it('concurrent enrolments of the same id produce exactly one identity and one winner', async () => {
     const token = 'session-token-d-0123456789abcdef';
+    const enroller = await authService.authenticate(enrollerToken);
     const results = await Promise.allSettled([
-      authService.enrollEndpoint(projectId, 'pi-host-d-001', 'A', token),
-      authService.enrollEndpoint(projectId, 'pi-host-d-001', 'A', token),
-      authService.enrollEndpoint(projectId, 'pi-host-d-001', 'A', token),
+      authService.enrollEndpoint(enroller, 'pi-host-d-001', 'A', token),
+      authService.enrollEndpoint(enroller, 'pi-host-d-001', 'A', token),
+      authService.enrollEndpoint(enroller, 'pi-host-d-001', 'A', token),
     ]);
     const fulfilled = results.filter((r) => r.status === 'fulfilled') as PromiseFulfilledResult<any>[];
     const rejected = results.filter((r) => r.status === 'rejected') as PromiseRejectedResult<any>[];

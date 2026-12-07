@@ -65,7 +65,8 @@ beforeAll(async () => {
   const d1 = await runtime.getD1Database('DB');
   // Apply every migration in order, exactly like production D1.
   const migrationFiles = ['0001_initial_schema.sql', '0002_work_records.sql', '0003_work_event_receipts.sql',
-    '0004_work_episodes.sql', '0005_suspended_state.sql', '0006_access_grants.sql'];
+    '0004_work_episodes.sql', '0005_suspended_state.sql', '0006_access_grants.sql',
+    '0007_enrolment_election.sql'];
   for (const file of migrationFiles) {
     const migration = readFileSync(join('src/db/migrations', file), 'utf8');
     const statements = migration.split('\n').filter((line) => !line.trimStart().startsWith('--'))

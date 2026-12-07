@@ -1,6 +1,7 @@
 import type { DatabaseSession } from '../db/database.js';
 import type { AuthPrincipal, EndpointRole } from '../core/types.js';
 import { SwitchboardError } from '../core/errors.js';
+import { hasScope } from '../core/authorize.js';
 
 export async function sha256(text: string): Promise<string> {
   const msgUint8 = new TextEncoder().encode(text);
@@ -60,6 +61,26 @@ export async function resolveCanonicalAccess(
     [projectId, endpointId]
   );
   return { scopes, steward: binding?.consent_status === 'consented' };
+}
+
+/**
+ * SWB-ENROL-002: resolve the separate owner enrolment election for one
+ * authenticated endpoint. The election is a distinct bit on the EXISTING
+ * owner-consent record: it is never derived from steward consent, never a
+ * credential scope, and never implied by any other authority. It grants only
+ * the narrow machine-enroller capability to the ONE designated endpoint, and
+ * only while that endpoint's own credential is the one presented.
+ */
+export async function resolveEnrolAuthority(
+  session: DatabaseSession,
+  projectId: string,
+  endpointId: string,
+): Promise<'election' | null> {
+  const row = await session.queryFirst<{ enrol_election: string | null }>(
+    `SELECT enrol_election FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
+    [projectId, endpointId]
+  );
+  return row?.enrol_election === 'elected' ? 'election' : null;
 }
 
 /**
@@ -302,11 +323,16 @@ export class AuthService {
    *   enrolment can orphan an unrecoverable credential.
    */
   async enrollEndpoint(
-    projectId: string,
+    actor: AuthPrincipal,
     endpointId: string,
     name: string,
     rawToken: string
   ): Promise<{ endpointId: string; projectId: string; role: 'agent'; scopes: string[]; status: 'enrolled' | 'replayed' }> {
+    // SWB-ENROL-002: the enroller never supplies its own project or identity.
+    // Both come from the authenticated principal, and the authority that
+    // permits the call is re-resolved from durable state inside the
+    // enrolment transaction below — never from the request body.
+    const projectId = actor.projectId;
     // Pi endpoint namespace (SWB-ENROL-001): the enroller may only mint
     // identities under the reserved 'pi-' prefix in its own project.
     if (!/^pi-[a-zA-Z0-9_\-.:]+$/.test(endpointId)) {
@@ -393,6 +419,13 @@ export class AuthService {
     let status: 'enrolled' | 'replayed';
     try {
       status = await this.db.transaction(async (tx) => {
+        // SWB-ENROL-002: authority is read from DURABLE state inside the same
+        // transaction as the write, so a withdrawn election cannot be raced
+        // into an enrolment and a caller-supplied endpoint id is never
+        // consulted. Only two paths exist: the explicitly issued 'enroll'
+        // credential scope, or an active owner election designating THIS
+        // authenticated endpoint.
+        await this.requireEnrolAuthority(actor, tx);
         const outcome = await classify(tx);
         if (outcome === 'replayed') return 'replayed';
         await tx.execute(
@@ -728,6 +761,148 @@ export class AuthService {
     return { identity_id: identityId, consent_status: 'withdrawn' };
   }
 
+  /**
+   * SWB-ENROL-002: single authorizer for machine enrolment. Two legitimate
+   * paths only:
+   *   (a) the explicitly issued 'enroll' credential scope (SWB-ENROL-001), or
+   *   (b) an active owner enrolment election that designates THIS
+   *       authenticated endpoint.
+   * Steward consent is never a path. Possession is proven by the presented
+   * credential — the authenticated principal's own endpoint id — never by an
+   * id supplied in a request body, so a caller cannot claim a known elected
+   * identity it does not hold. Resolved against a session so the check can
+   * share the enrolment transaction's view of durable state.
+   */
+  async requireEnrolAuthority(
+    actor: AuthPrincipal,
+    session: DatabaseSession = this.db,
+  ): Promise<'scope' | 'election'> {
+    if (hasScope(actor, 'enroll')) return 'scope';
+    if ((await resolveEnrolAuthority(session, actor.projectId, actor.endpointId)) === 'election') {
+      return 'election';
+    }
+    throw new SwitchboardError(
+      'FORBIDDEN',
+      'Machine enrolment requires the issued enroll scope or an active owner enrolment election for the authenticated endpoint',
+      { details: { op: 'enrollAgent', endpointId: actor.endpointId } }
+    );
+  }
+
+  /**
+   * SWB-ENROL-002: OWNER action recording the separate enrolment election.
+   * Reuses the existing owner-consent storage (access_bindings) and the same
+   * admin-credential approval surface as steward consent, but as its own bit:
+   * recording or clearing it never changes consent_status, and holding
+   * steward consent never yields enrolment authority. The target must be an
+   * existing, active, non-admin identity. Durable until explicitly withdrawn
+   * — no expiry and no inactivity timeout, because a silently lapsed election
+   * would strand unattended enrolment. Idempotent per request_id in effect:
+   * re-electing the same identity is a replay of the same durable state.
+   */
+  async electEnrolment(
+    actor: AuthPrincipal,
+    input: { identityId: string; requestId: string },
+  ): Promise<Record<string, unknown>> {
+    if (actor.role !== 'admin' || !actor.scopes.includes('admin')) {
+      throw new SwitchboardError('FORBIDDEN', 'Enrolment election requires an admin credential');
+    }
+    if (!input.requestId || input.requestId.length > 128) {
+      throw new SwitchboardError('INVALID_INPUT', 'request_id is required (max 128 chars)');
+    }
+    const target = await this.db.queryFirst<{ role: string; state: string | null }>(
+      `SELECT e.role, s.state
+         FROM endpoints e
+         LEFT JOIN endpoint_status s
+           ON s.endpoint_id = e.id AND s.project_id = e.project_id
+        WHERE e.id = ? AND e.project_id = ?`,
+      [input.identityId, actor.projectId]
+    );
+    if (!target) {
+      throw new SwitchboardError('NOT_FOUND', `Identity '${input.identityId}' not found in project`);
+    }
+    if (target.role === 'admin') {
+      throw new SwitchboardError(
+        'FORBIDDEN',
+        'Enrolment election cannot be granted to an administrator identity'
+      );
+    }
+    if (target.state === 'suspended' || target.state === 'retired') {
+      throw new SwitchboardError(
+        'FORBIDDEN',
+        `Identity '${input.identityId}' is ${target.state}; elect only an active machine enroller`
+      );
+    }
+    const now = Date.now();
+    // One atomic statement. An existing steward consent row keeps its
+    // consent_status, consented_by, request_id and created_at untouched: only
+    // the separate election columns are written here.
+    await this.db.execute(
+      `INSERT INTO access_bindings
+         (project_id, endpoint_id, consent_status, consented_by, request_id, created_at,
+          enrol_election, enrol_elected_at, enrol_elected_by, enrol_request_id)
+       VALUES (?, ?, 'none', ?, ?, ?, 'elected', ?, ?, ?)
+       ON CONFLICT(project_id, endpoint_id) DO UPDATE SET
+         enrol_election = 'elected',
+         enrol_elected_at = excluded.enrol_elected_at,
+         enrol_elected_by = excluded.enrol_elected_by,
+         enrol_request_id = excluded.enrol_request_id`,
+      [
+        actor.projectId,
+        input.identityId,
+        actor.endpointId,
+        input.requestId,
+        now,
+        now,
+        actor.endpointId,
+        input.requestId,
+      ]
+    );
+    // Read back only AFTER the write is durable: a D1 transaction stages its
+    // writes until commit, so a read inside one would report stale state.
+    const committed = await this.db.queryFirst<{
+      enrol_election: string;
+      enrol_elected_at: number | null;
+      enrol_elected_by: string | null;
+      consent_status: string;
+    }>(
+      `SELECT enrol_election, enrol_elected_at, enrol_elected_by, consent_status
+         FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
+      [actor.projectId, input.identityId]
+    );
+    return {
+      identity_id: input.identityId,
+      enrol_election: committed?.enrol_election === 'elected' ? 'elected' : 'none',
+      elected_by: committed?.enrol_elected_by ?? actor.endpointId,
+      elected_at: committed?.enrol_elected_at ?? now,
+      steward_consent: committed?.consent_status === 'consented' ? 'consented' : 'none',
+      request_id: input.requestId,
+      effect:
+        'narrow machine-enroller authority only: create NEW agent identities with fixed read/write scopes; never admin, never existing identities, never implied by steward consent',
+    };
+  }
+
+  /** Withdraw the enrolment election; takes effect on the next enrolment request. */
+  async clearEnrolmentElection(
+    actor: AuthPrincipal,
+    identityId: string,
+  ): Promise<Record<string, unknown>> {
+    if (actor.role !== 'admin' || !actor.scopes.includes('admin')) {
+      throw new SwitchboardError('FORBIDDEN', 'Enrolment election withdrawal requires an admin credential');
+    }
+    await this.db.execute(
+      `UPDATE access_bindings
+          SET enrol_election = 'none', enrol_elected_at = NULL,
+              enrol_elected_by = NULL, enrol_request_id = NULL
+        WHERE project_id = ? AND endpoint_id = ?`,
+      [actor.projectId, identityId]
+    );
+    const committed = await resolveEnrolAuthority(this.db, actor.projectId, identityId);
+    return {
+      identity_id: identityId,
+      enrol_election: committed === 'election' ? 'elected' : 'none',
+    };
+  }
+
   // =========================================================================
   // ACCESS-001-SWB: canonical per-identity access management.
   //
@@ -775,12 +950,18 @@ export class AuthService {
       [projectId, endpointId]
     );
     const revision = grants.reduce((max, r) => Math.max(max, r.revision), 0);
-    const binding = await session.queryFirst<{ cred: number; state: string | null; consent: string | null }>(
+    const binding = await session.queryFirst<{
+      cred: number;
+      state: string | null;
+      consent: string | null;
+      enrol: string | null;
+    }>(
       `SELECT
          (SELECT COUNT(*) FROM credentials WHERE endpoint_id = ? AND project_id = ? AND revoked = 0) AS cred,
          (SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?) AS state,
-         (SELECT consent_status FROM access_bindings WHERE endpoint_id = ? AND project_id = ?) AS consent`,
-      [endpointId, projectId, endpointId, projectId, endpointId, projectId]
+         (SELECT consent_status FROM access_bindings WHERE endpoint_id = ? AND project_id = ?) AS consent,
+         (SELECT enrol_election FROM access_bindings WHERE endpoint_id = ? AND project_id = ?) AS enrol`,
+      [endpointId, projectId, endpointId, projectId, endpointId, projectId, endpointId, projectId]
     );
     const parsedGrants = grants.map((g) => {
       let perms: string[] = [];
@@ -794,6 +975,7 @@ export class AuthService {
       bindingStatus: !endpoint ? 'unbound' : (binding?.cred ?? 0) > 0 ? 'bound' : 'credential-missing',
       lifecycleState: binding?.state ?? null,
       stewardConsent: binding?.consent ?? null,
+      enrolElection: binding?.enrol ?? null,
     };
   }
 
@@ -1372,6 +1554,7 @@ export class AuthService {
       binding_status: state.bindingStatus,
       lifecycle_state: state.lifecycleState,
       steward_consent: state.stewardConsent === 'consented' ? 'consented' : 'none',
+      enrol_election: state.enrolElection === 'elected' ? 'elected' : 'none',
     };
   }
 
@@ -1405,6 +1588,7 @@ export class AuthService {
         binding_status: state.bindingStatus,
         lifecycle_state: state.lifecycleState,
         steward_consent: state.stewardConsent === 'consented' ? 'consented' : 'none',
+        enrol_election: state.enrolElection === 'elected' ? 'elected' : 'none',
       });
     }
     return { identities, bounded: endpoints.length >= 200 };

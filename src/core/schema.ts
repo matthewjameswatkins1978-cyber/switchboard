@@ -125,6 +125,15 @@ export const EnrolEndpointSchema = z.object({
   token: z.string().min(16).max(256),
 });
 
+// SWB-ENROL-002: owner enrolment election. Reuses the steward-consent shape
+// because it is the same owner approval action, but it is recorded in its own
+// column and never changes consent_status. No expiry field exists by design:
+// an election is durable until the owner explicitly withdraws it.
+export const EnrolmentElectionSchema = z.object({
+  identity_id: IdSchema,
+  request_id: z.string().min(1).max(128),
+});
+
 export const CreateChannelSchema = z.object({
   id: IdSchema,
   name: z.string().min(1).max(128),

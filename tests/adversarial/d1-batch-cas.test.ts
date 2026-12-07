@@ -43,6 +43,7 @@ const MIGRATIONS = [
   '0004_work_episodes.sql',
   '0005_suspended_state.sql',
   '0006_access_grants.sql',
+  '0007_enrolment_election.sql',
 ];
 
 async function applyMigrationsTo(binding: { prepare(sql: string): unknown; batch(statements: unknown[]): Promise<unknown> }): Promise<void> {

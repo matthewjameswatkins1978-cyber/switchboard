@@ -66,6 +66,10 @@ beforeAll(async () => {
   // sees the same schema as production (canonical grant + binding tables).
   const accessMigration = readFileSync('src/db/migrations/0006_access_grants.sql', 'utf8');
   await d1.batch(accessMigration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => d1.prepare(sql)));
+  // SWB-ENROL-002: the separate owner enrolment election columns live on the
+  // same binding record, so the election migration follows the binding table.
+  const electionMigration = readFileSync('src/db/migrations/0007_enrolment_election.sql', 'utf8');
+  await d1.batch(electionMigration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => d1.prepare(sql)));
   const db = new D1Adapter(d1);
   const auth = new AuthService(db);
   await auth.registerEndpoint('fictional-workshop', 'lucy-chat', 'Lucy');

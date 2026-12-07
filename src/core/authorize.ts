@@ -78,6 +78,12 @@ export const OP_SCOPES: Record<string, Scope> = {
   // admin: the enroller can never touch existing identities, mint admin
   // scopes, or cross projects.
   enrollAgent: 'enroll',
+  // SWB-ENROL-002: dual-authority operation. This table declares only the
+  // scope half. An owner enrolment election is an equally valid path that
+  // grants NO credential scope, so enrolment is authorized by
+  // AuthService.requireEnrolAuthority (issued 'enroll' scope OR active owner
+  // election for the presented identity) and never by requireOp alone.
+  // Steward consent is never a path to enrolment authority.
   // ACCESS-001-SWB access management: canonical per-identity grants. Requires
   // explicit access-management permission AND owner/steward authority
   // (requireAccessManage); an ordinary agent can never call these.
@@ -85,6 +91,11 @@ export const OP_SCOPES: Record<string, Scope> = {
   // admin credential, deliberately separate from conversational access ops.
   approveStewardConsent: 'admin',
   clearStewardConsent: 'admin',
+  // SWB-ENROL-002: the owner's separate enrolment election, recorded on the
+  // same admin-credential approval surface but as its own bit — never as
+  // steward consent, and never expiring with inactivity.
+  electEnrolment: 'admin',
+  clearEnrolmentElection: 'admin',
   accessSet: 'access-manage',
   accessGet: 'access-manage',
   accessList: 'access-manage',

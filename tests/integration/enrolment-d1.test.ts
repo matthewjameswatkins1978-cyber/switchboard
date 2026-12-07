@@ -7,6 +7,7 @@ import { AuthService } from '../../src/auth/auth-service.js';
 import { SwitchboardService } from '../../src/core/service.js';
 import { SwitchboardError } from '../../src/core/errors.js';
 import type { DatabaseSession } from '../../src/db/database.js';
+import type { AuthPrincipal } from '../../src/core/types.js';
 
 /**
  * SWB-ENROL-001-R1: production-equivalent proof of enrolment durability and
@@ -21,6 +22,7 @@ describe.each([
   let db: DatabaseSession;
   let auth: AuthService;
   let svc: SwitchboardService;
+  const enrollers: Record<string, AuthPrincipal> = {};
 
   const projectA = 'proj-workshop';
   const projectB = 'proj-other';
@@ -32,10 +34,22 @@ describe.each([
     svc = new SwitchboardService(db);
     await auth.createProject(projectA, 'Workshop');
     await auth.createProject(projectB, 'Other');
+    // SWB-ENROL-002: enrolment authority now comes from the authenticated
+    // principal. Each project gets one real admin-provisioned machine
+    // enroller credential; the helper below presents that endpoint's own
+    // principal, exactly as the HTTP route does.
+    for (const [project, endpointId, token] of [
+      [projectA, 'pi-enroller-a', 'd1-enroller-a-token-0123456789'],
+      [projectB, 'pi-enroller-b', 'd1-enroller-b-token-0123456789'],
+    ] as const) {
+      await auth.registerEndpoint(project, endpointId, 'Machine Enroller', 'agent');
+      await auth.issueToken(project, endpointId, token, ['read', 'write', 'enroll']);
+      enrollers[project] = await auth.authenticate(token);
+    }
   });
 
   const enrol = (projectId: string, id: string, token: string, name = 'Enrolled') =>
-    auth.enrollEndpoint(projectId, id, name, token);
+    auth.enrollEndpoint(enrollers[projectId], id, name, token);
 
   it('simultaneous same-key enrolments with the same token yield exactly one identity and no orphan credential', async () => {
     const token = 'race-same-token-0123456789abcdef';
@@ -182,8 +196,11 @@ describe.each([
       `SELECT id FROM endpoints WHERE id = 'pi-xp-001' AND project_id = '${projectB}'`
     );
     expect(bRows).toHaveLength(0);
+    // Project B's credentials now include the SWB-ENROL-002 enroller fixture
+    // issued in beforeEach; the failed cross-project enrolment must add
+    // nothing for the colliding identity.
     const bCreds = await db.query<{ token_hash: string }[]>(
-      `SELECT token_hash FROM credentials WHERE project_id = '${projectB}'`
+      `SELECT token_hash FROM credentials WHERE project_id = '${projectB}' AND endpoint_id = 'pi-xp-001'`
     );
     expect(bCreds).toHaveLength(0);
   });

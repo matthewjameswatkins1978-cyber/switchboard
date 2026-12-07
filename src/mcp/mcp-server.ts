@@ -4,7 +4,7 @@ import type { SwitchboardService } from '../core/service.js';
 import type { AuthPrincipal } from '../core/types.js';
 import { AuthService } from '../auth/auth-service.js';
 import { SwitchboardError } from '../core/errors.js';
-import { requireAccessManage, requireOp } from '../core/authorize.js';
+import { requireAccessManage, requireAdmin, requireOp } from '../core/authorize.js';
 import { BudgetManager } from '../operations/budget.js';
 import { WorkService } from '../work/work-service.js';
 import { registerWorkTools } from '../work/mcp-tools.js';
@@ -380,6 +380,38 @@ export function createSwitchboardMcpServer(
           expectedRevision: params.expected_revision,
         });
         return auditedResult('switchboard_access_revoke', receipt);
+      }
+    );
+    // SWB-ENROL-002: the owner's separate enrolment election, mirrored over
+    // MCP through the same domain authorization as HTTP. It is its own bit:
+    // never steward consent, never expiring with inactivity, and it grants
+    // only the narrow machine-enroller capability to one non-admin identity.
+    server.tool(
+      'switchboard_enrolment_election',
+      {
+        identity_id: z.string().describe('Existing active non-admin identity to elect as machine enroller'),
+        request_id: z.string().describe('Idempotency key for this election'),
+      },
+      async (params) => {
+        requireAdmin(principal, 'electEnrolment');
+        requireOp(principal, 'electEnrolment');
+        const receipt = await auth.electEnrolment(principal, {
+          identityId: params.identity_id,
+          requestId: params.request_id,
+        });
+        return auditedResult('switchboard_enrolment_election', receipt);
+      }
+    );
+    server.tool(
+      'switchboard_enrolment_election_clear',
+      { identity_id: z.string().describe('Identity whose enrolment election should be withdrawn') },
+      async (params) => {
+        requireAdmin(principal, 'clearEnrolmentElection');
+        requireOp(principal, 'clearEnrolmentElection');
+        return auditedResult(
+          'switchboard_enrolment_election_clear',
+          await auth.clearEnrolmentElection(principal, params.identity_id)
+        );
       }
     );
   }

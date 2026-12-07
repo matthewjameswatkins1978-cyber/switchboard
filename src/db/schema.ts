@@ -276,6 +276,14 @@ CREATE TABLE IF NOT EXISTS access_bindings (
   consented_by TEXT NOT NULL,
   request_id TEXT NOT NULL,
   created_at INTEGER NOT NULL,
+  -- SWB-ENROL-002: separate owner enrolment election bit. Deliberately a
+  -- different column from consent_status so steward consent can never be
+  -- read as, implied by, or elevated into enrolment authority. 'elected' |
+  -- 'none'; durable until the owner withdraws it, never expiring.
+  enrol_election TEXT NOT NULL DEFAULT 'none',
+  enrol_elected_at INTEGER,
+  enrol_elected_by TEXT,
+  enrol_request_id TEXT,
   PRIMARY KEY (project_id, endpoint_id)
 );
 
@@ -293,6 +301,28 @@ CREATE TABLE IF NOT EXISTS access_receipts (
 export async function initializeSchema(db: DatabaseSession): Promise<void> {
   await db.exec(SCHEMA_SQL);
   await ensureSuspendedState(db);
+  await ensureEnrolmentElection(db);
+}
+
+/**
+ * 0007 (SWB-ENROL-002): add the separate owner enrolment-election bit to
+ * access_bindings on databases created before it existed. Additive only —
+ * existing steward consent rows keep their consent_status and default to
+ * 'none' for the election, so an upgrade never widens existing authority.
+ * Idempotent, one statement per step, D1-compatible: the Worker never runs
+ * migrations itself, so an operator applies 0007 and this repair is the
+ * safety net for a database that already initialized.
+ */
+export async function ensureEnrolmentElection(db: DatabaseSession): Promise<boolean> {
+  const row = await db.queryFirst<{ sql: string | null }>(
+    `SELECT sql FROM sqlite_master WHERE name = 'access_bindings'`
+  );
+  if (!row?.sql || row.sql.includes('enrol_election')) return false;
+  await db.execute(`ALTER TABLE access_bindings ADD COLUMN enrol_election TEXT NOT NULL DEFAULT 'none'`);
+  await db.execute(`ALTER TABLE access_bindings ADD COLUMN enrol_elected_at INTEGER`);
+  await db.execute(`ALTER TABLE access_bindings ADD COLUMN enrol_elected_by TEXT`);
+  await db.execute(`ALTER TABLE access_bindings ADD COLUMN enrol_request_id TEXT`);
+  return true;
 }
 
 /**
