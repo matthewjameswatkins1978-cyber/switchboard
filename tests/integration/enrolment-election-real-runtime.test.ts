@@ -95,8 +95,13 @@ const binding = (identity: string) => db.queryFirst<{
   [project, identity]
 );
 
+// Every ownerScreen() call is exactly one human approval on the owner-verified
+// surface; the counter proves how many approvals a step actually consumed.
+let ownerApprovals = 0;
+
 /** Owner-verified consent screen: GET the form, then POST the passphrase. */
 async function ownerScreen(fields: Record<string, string>) {
+  ownerApprovals += 1;
   const issuer = JSON.parse(await (await request('/.well-known/oauth-authorization-server')).text()) as {
     authorization_endpoint: string;
     registration_endpoint: string;
@@ -186,6 +191,7 @@ it('bootstraps enrolment from owner verification alone on real workerd + D1', as
   expect(await db.queryFirst(`SELECT id FROM endpoints WHERE id = 'pi-wrong-identity-1'`)).toBeNull();
 
   // ---- 4. The owner-verified screen records the SEPARATE election.
+  const approvalsBeforeElection = ownerApprovals;
   const elected = await ownerScreen({ identity: 'pi-enrollee', elect: 'elect' });
   expect(elected.status).toBe(303);
   const electedRow = await binding('pi-enrollee');
@@ -205,6 +211,9 @@ it('bootstraps enrolment from owner verification alone on real workerd + D1', as
   expect(identity.status).toBe(200);
   expect(await identity.json()).toMatchObject({ endpointId: 'pi-enrollee', scopes: ['read', 'write'] });
 
+  // ONE approval total authorised this enrolment: the election in step 4. No
+  // second owner action, no admin credential, no token sharing, no row injection.
+  expect(ownerApprovals - approvalsBeforeElection).toBe(1);
   const freshToken = randomBytes(24).toString('hex');
   const enrolled = await json('/api/v1/enrol', enrollerToken, {
     id: 'pi-fresh-agent-1', name: 'pi-fresh-agent-1', token: freshToken,
