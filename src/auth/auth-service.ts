@@ -809,53 +809,16 @@ export class AuthService {
     if (!input.requestId || input.requestId.length > 128) {
       throw new SwitchboardError('INVALID_INPUT', 'request_id is required (max 128 chars)');
     }
-    const target = await this.db.queryFirst<{ role: string; state: string | null }>(
-      `SELECT e.role, s.state
-         FROM endpoints e
-         LEFT JOIN endpoint_status s
-           ON s.endpoint_id = e.id AND s.project_id = e.project_id
-        WHERE e.id = ? AND e.project_id = ?`,
-      [input.identityId, actor.projectId]
-    );
-    if (!target) {
-      throw new SwitchboardError('NOT_FOUND', `Identity '${input.identityId}' not found in project`);
-    }
-    if (target.role === 'admin') {
-      throw new SwitchboardError(
-        'FORBIDDEN',
-        'Enrolment election cannot be granted to an administrator identity'
-      );
-    }
-    if (target.state === 'suspended' || target.state === 'retired') {
-      throw new SwitchboardError(
-        'FORBIDDEN',
-        `Identity '${input.identityId}' is ${target.state}; elect only an active machine enroller`
-      );
-    }
-    const now = Date.now();
-    // One atomic statement. An existing steward consent row keeps its
-    // consent_status, consented_by, request_id and created_at untouched: only
-    // the separate election columns are written here.
-    await this.db.execute(
-      `INSERT INTO access_bindings
-         (project_id, endpoint_id, consent_status, consented_by, request_id, created_at,
-          enrol_election, enrol_elected_at, enrol_elected_by, enrol_request_id)
-       VALUES (?, ?, 'none', ?, ?, ?, 'elected', ?, ?, ?)
-       ON CONFLICT(project_id, endpoint_id) DO UPDATE SET
-         enrol_election = 'elected',
-         enrol_elected_at = excluded.enrol_elected_at,
-         enrol_elected_by = excluded.enrol_elected_by,
-         enrol_request_id = excluded.enrol_request_id`,
-      [
-        actor.projectId,
-        input.identityId,
-        actor.endpointId,
-        input.requestId,
-        now,
-        now,
-        actor.endpointId,
-        input.requestId,
-      ]
+    await this.requireEnrolElectionTarget(actor.projectId, input.identityId);
+    // One atomic statement, shared with the owner-verified surface below, so
+    // there is no window in which the election is half-written. An existing
+    // steward consent row keeps its consent_status, consented_by, request_id
+    // and created_at untouched: only the separate election columns are written.
+    await this.writeEnrolElection(
+      actor.projectId,
+      input.identityId,
+      actor.endpointId,
+      input.requestId
     );
     // Read back only AFTER the write is durable: a D1 transaction stages its
     // writes until commit, so a read inside one would report stale state.
@@ -873,12 +836,132 @@ export class AuthService {
       identity_id: input.identityId,
       enrol_election: committed?.enrol_election === 'elected' ? 'elected' : 'none',
       elected_by: committed?.enrol_elected_by ?? actor.endpointId,
-      elected_at: committed?.enrol_elected_at ?? now,
+      elected_at: committed?.enrol_elected_at ?? null,
       steward_consent: committed?.consent_status === 'consented' ? 'consented' : 'none',
       request_id: input.requestId,
       effect:
         'narrow machine-enroller authority only: create NEW agent identities with fixed read/write scopes; never admin, never existing identities, never implied by steward consent',
     };
+  }
+
+  /**
+   * SWB-ENROL-002-R1 (bootstrap repair, after Lucy's source review of a5999e3):
+   * the SAME separate election, recorded through the EXISTING owner-verified
+   * approval surface - the owner passphrase on the OAuth consent screen -
+   * instead of an admin credential.
+   *
+   * Why: the admin route is circular when the only known admin credential is
+   * unusable, which stranded unattended bootstrap even though the owner was
+   * present and verifiable. This method is deliberately NOT reachable from any
+   * conversational, HTTP or MCP tool: its only caller is the owner-verified
+   * OAuth approval handler in chatgpt-oauth.ts.
+   *
+   * It writes exactly the same durable columns as electEnrolment and never
+   * touches consent_status / consented_by / request_id / created_at of an
+   * existing steward row: an election can never be manufactured into steward
+   * consent, and steward consent can never be read as an election. The target
+   * must be an existing, active, non-admin identity. Durable until explicitly
+   * withdrawn - no expiry and no inactivity timeout; withdrawal takes effect
+   * on the next enrolment request.
+   */
+  async applyOwnerElection(
+    projectId: string,
+    identityId: string,
+    action: 'elect' | 'withdraw',
+    requestId: string,
+  ): Promise<Record<string, unknown>> {
+    if (!requestId || requestId.length > 128) {
+      throw new SwitchboardError('INVALID_INPUT', 'request_id is required (max 128 chars)');
+    }
+    await this.requireEnrolElectionTarget(projectId, identityId);
+    if (action === 'elect') {
+      await this.writeEnrolElection(projectId, identityId, 'owner-consent', requestId);
+    } else {
+      await this.db.execute(
+        `UPDATE access_bindings
+            SET enrol_election = 'none', enrol_elected_at = NULL,
+                enrol_elected_by = NULL, enrol_request_id = NULL
+          WHERE project_id = ? AND endpoint_id = ?`,
+        [projectId, identityId]
+      );
+    }
+    // Read back only AFTER the write is durable (#12: a D1 transaction stages
+    // its writes until commit, so a read inside one would report stale state).
+    const committed = await this.db.queryFirst<{
+      enrol_election: string;
+      enrol_elected_at: number | null;
+      enrol_elected_by: string | null;
+      consent_status: string;
+    }>(
+      `SELECT enrol_election, enrol_elected_at, enrol_elected_by, consent_status
+         FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
+      [projectId, identityId]
+    );
+    return {
+      identity_id: identityId,
+      enrol_election: committed?.enrol_election === 'elected' ? 'elected' : 'none',
+      elected_by: committed?.enrol_elected_by ?? null,
+      elected_at: committed?.enrol_elected_at ?? null,
+      steward_consent: committed?.consent_status === 'consented' ? 'consented' : 'none',
+      request_id: requestId,
+      authorised_by: 'owner-verified-consent-screen',
+      effect:
+        'narrow machine-enroller authority only: create NEW agent identities with fixed read/write scopes; never admin, never existing identities, never implied by steward consent',
+    };
+  }
+
+  /**
+   * The one atomic election write, shared by the admin route and the
+   * owner-verified surface. A single statement, so a crash or a concurrent
+   * request can never leave the election half-recorded, and an existing
+   * steward row's consent bookkeeping is left untouched.
+   */
+  private async writeEnrolElection(
+    projectId: string,
+    identityId: string,
+    electedBy: string,
+    requestId: string,
+  ): Promise<void> {
+    const now = Date.now();
+    await this.db.execute(
+      `INSERT INTO access_bindings
+         (project_id, endpoint_id, consent_status, consented_by, request_id, created_at,
+          enrol_election, enrol_elected_at, enrol_elected_by, enrol_request_id)
+       VALUES (?, ?, 'none', ?, ?, ?, 'elected', ?, ?, ?)
+       ON CONFLICT(project_id, endpoint_id) DO UPDATE SET
+         enrol_election = 'elected',
+         enrol_elected_at = excluded.enrol_elected_at,
+         enrol_elected_by = excluded.enrol_elected_by,
+         enrol_request_id = excluded.enrol_request_id`,
+      [projectId, identityId, electedBy, requestId, now, now, electedBy, requestId]
+    );
+  }
+
+  /** An election target must be an existing, active, non-admin identity. */
+  private async requireEnrolElectionTarget(projectId: string, identityId: string): Promise<void> {
+    const target = await this.db.queryFirst<{ role: string; state: string | null }>(
+      `SELECT e.role, s.state
+         FROM endpoints e
+         LEFT JOIN endpoint_status s
+           ON s.endpoint_id = e.id AND s.project_id = e.project_id
+        WHERE e.id = ? AND e.project_id = ?`,
+      [identityId, projectId]
+    );
+    if (!target) {
+      throw new SwitchboardError('NOT_FOUND', `Identity '${identityId}' not found in project`);
+    }
+    if (target.role === 'admin') {
+      throw new SwitchboardError(
+        'FORBIDDEN',
+        'Enrolment election cannot be granted to an administrator identity'
+      );
+    }
+    if (target.state === 'suspended' || target.state === 'retired') {
+      throw new SwitchboardError(
+        'FORBIDDEN',
+        `Identity '${identityId}' is ${target.state}; elect only an active machine enroller`
+      );
+    }
   }
 
   /** Withdraw the enrolment election; takes effect on the next enrolment request. */

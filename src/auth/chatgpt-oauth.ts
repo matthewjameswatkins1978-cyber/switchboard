@@ -226,6 +226,17 @@ export async function routeChatGptOAuth(
               '<option value="grant">Grant steward authority</option>' +
               '<option value="withdraw">Withdraw steward authority</option>' +
               '</select></label><br>' +
+              // SWB-ENROL-002-R1: a THIRD independent owner decision, on the
+              // same passphrase-verified screen. Electing here grants the
+              // narrow machine-enroller authority (create NEW agent identities,
+              // fixed read/write) without any admin credential, which is the
+              // only non-circular bootstrap when the admin credential is
+              // unusable. It never grants or implies steward consent.
+              '<label>Machine enrolment election (separate from steward consent) <select name="elect">' +
+              '<option value="">No change</option>' +
+              '<option value="elect">Elect this identity to enrol new agents</option>' +
+              '<option value="withdraw">Withdraw enrolment election</option>' +
+              '</select></label><br>' +
               '<label>Owner passphrase <input name="owner" type="password" required autocomplete="off"></label>' +
               '<button type="submit">Verify and approve</button></form></html>',
               { headers: consent.headers },
@@ -272,6 +283,9 @@ export async function routeChatGptOAuth(
           const stewardAction = form.get('steward') === 'grant'
             ? 'grant'
             : form.get('steward') === 'withdraw' ? 'withdraw' : null;
+          const electionAction = form.get('elect') === 'elect'
+            ? 'elect'
+            : form.get('elect') === 'withdraw' ? 'withdraw' : null;
           const ownerDb = env.DB
             ? new AuthService(new D1Adapter(env.DB as never))
             : null;
@@ -281,6 +295,15 @@ export async function routeChatGptOAuth(
               if (stewardAction) {
                 await ownerDb.applyOwnerConsent(projectId, targetIdentity, stewardAction,
                   await consentRequestId(form.get('handle') ?? ''));
+              }
+              if (electionAction) {
+                // SWB-ENROL-002-R1: the separate enrolment election is recorded
+                // through THIS owner-verified surface, not the admin route, so a
+                // missing or unusable admin credential cannot strand bootstrap.
+                // It stays a different bit from steward consent and never
+                // changes consent_status.
+                await ownerDb.applyOwnerElection(projectId, targetIdentity, electionAction,
+                  (await consentRequestId(form.get('handle') ?? '')) + '-election');
               }
             }
           } catch (error) {
