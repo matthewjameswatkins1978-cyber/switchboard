@@ -218,4 +218,73 @@ describe.each([
     );
     expect(res.status).toBe(201);
   });
+
+  it('withdraws a stale election from a suspended or retired identity, and reactivation never restores it', async () => {
+    const setState = (state: string) => db.execute(
+      `INSERT INTO endpoint_status
+         (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
+       VALUES (?, ?, ?, 'acceptance test', 1, ?, ?, 'admin')
+       ON CONFLICT(endpoint_id) DO UPDATE SET state = excluded.state`,
+      ['pi-enrollee', projectId, state, Date.now(), Date.now()],
+    );
+
+    await auth.applyOwnerElection(projectId, 'pi-enrollee', 'elect', 'owner-req-elect-susp-1');
+    expect(await resolveEnrolAuthority(db, projectId, 'pi-enrollee')).toBe('election');
+
+    await setState('suspended');
+    // Granting still requires an active machine: an election is not transferable
+    // to a machine that is out of service.
+    await expect(auth.applyOwnerElection(projectId, 'pi-enrollee', 'elect', 'owner-req-elect-susp-2'))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    // Revoking does not: the owner must be able to take stale authority away
+    // from a machine that can no longer be reached.
+    expect(await auth.applyOwnerElection(projectId, 'pi-enrollee', 'withdraw', 'owner-req-withdraw-susp-1'))
+      .toMatchObject({ enrol_election: 'none' });
+
+    // A retired machine can still be cleaned up the same way.
+    await auth.applyOwnerElection(projectId, 'pi-enrollee', 'elect', 'owner-req-elect-retired-1').catch(() => null);
+    await setState('available');
+    await auth.applyOwnerElection(projectId, 'pi-enrollee', 'elect', 'owner-req-elect-retired-2');
+    await setState('retired');
+    expect(await auth.applyOwnerElection(projectId, 'pi-enrollee', 'withdraw', 'owner-req-withdraw-retired-1'))
+      .toMatchObject({ enrol_election: 'none' });
+
+    // Reactivation restores the machine, never the authority it lost.
+    await setState('available');
+    expect(await resolveEnrolAuthority(db, projectId, 'pi-enrollee')).toBeNull();
+    expect(await auth.authenticate(enrolleeToken)).toMatchObject({ endpointId: 'pi-enrollee' });
+    expect((await enrolAs(enrolleeToken, 'pi-reactivated-1', 'reactivated-token-1-0123456789')).status).toBe(403);
+
+    // A typo still cannot look like a successful revocation.
+    await expect(auth.applyOwnerElection(projectId, 'ghost-agent', 'withdraw', 'owner-req-withdraw-ghost'))
+      .rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('keeps the separate election when steward consent is withdrawn on either surface', async () => {
+    const row = () => db.queryFirst<{ consent_status: string; enrol_election: string }>(
+      `SELECT consent_status, enrol_election FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
+      [projectId, 'pi-enrollee'],
+    );
+
+    await auth.applyOwnerConsent(projectId, 'pi-enrollee', 'grant', 'owner-consent-pres-1');
+    await auth.applyOwnerElection(projectId, 'pi-enrollee', 'elect', 'owner-req-elect-pres-1');
+    expect(await row()).toMatchObject({ consent_status: 'consented', enrol_election: 'elected' });
+
+    await auth.applyOwnerConsent(projectId, 'pi-enrollee', 'withdraw', 'owner-consent-withdraw-pres-1');
+    expect(await row()).toMatchObject({ consent_status: 'none', enrol_election: 'elected' });
+    // The withdrawal removed steward consent only; machine enrolment authority
+    // the owner granted as a separate decision still works.
+    expect((await enrolAs(enrolleeToken, 'pi-preserved-1', 'preserved-token-1-0123456789')).status).toBe(201);
+
+    const admin = { endpointId: 'admin', projectId, role: 'admin' as const, scopes: ['read', 'write', 'admin'] };
+    await auth.approveStewardConsent(admin, { identityId: 'plain-agent', requestId: 'admin-consent-pres-1' });
+    await auth.applyOwnerElection(projectId, 'plain-agent', 'elect', 'owner-req-elect-pres-2');
+    await auth.clearStewardConsent(admin, 'plain-agent');
+    const adminWithdrawn = await db.queryFirst<{ consent_status: string; enrol_election: string }>(
+      `SELECT consent_status, enrol_election FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
+      [projectId, 'plain-agent'],
+    );
+    expect(adminWithdrawn).toMatchObject({ consent_status: 'none', enrol_election: 'elected' });
+    expect((await enrolAs(plainToken, 'pi-preserved-2', 'preserved-token-2-0123456789')).status).toBe(201);
+  });
 });

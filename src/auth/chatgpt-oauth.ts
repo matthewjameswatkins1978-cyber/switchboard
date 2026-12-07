@@ -289,12 +289,35 @@ export async function routeChatGptOAuth(
           const ownerDb = env.DB
             ? new AuthService(new D1Adapter(env.DB as never))
             : null;
+          const handle = form.get('handle') ?? '';
+          // SWB-ENROL-002-ACCEPTANCE (defect 1): the single-use approval handle
+          // is validated AND consumed BEFORE any durable authority changes. The
+          // read-only target check runs first so an unknown or admin identity
+          // cannot burn the handle on a 404/403; the handle is then proven valid
+          // and consumed; only afterwards may steward consent or the separate
+          // enrolment election be written.
+          //
+          // The ORDERING is the security property: an invalid, expired,
+          // differently-bound or already-consumed handle must leave durable
+          // authority exactly as it was, however correct the owner passphrase
+          // is. Previously the authority write came first, so a replayed or
+          // stale form mutated steward/election state and only then returned 400.
+          if (ownerDb) {
+            try {
+              await ownerDb.ownerBindingTarget(projectId, targetIdentity);
+            } catch (error) {
+              if (error instanceof SwitchboardError) {
+                return new Response(error.message, { status: error.code === 'NOT_FOUND' ? 404 : 403, headers });
+              }
+              throw error;
+            }
+          }
+          const approved = await oauth.approveConsent(authRequest, handle, { scope: [scope] });
+          const requestId = await consentRequestId(handle);
           try {
             if (ownerDb) {
-              await ownerDb.ownerBindingTarget(projectId, targetIdentity);
               if (stewardAction) {
-                await ownerDb.applyOwnerConsent(projectId, targetIdentity, stewardAction,
-                  await consentRequestId(form.get('handle') ?? ''));
+                await ownerDb.applyOwnerConsent(projectId, targetIdentity, stewardAction, requestId);
               }
               if (electionAction) {
                 // SWB-ENROL-002-R1: the separate enrolment election is recorded
@@ -303,7 +326,7 @@ export async function routeChatGptOAuth(
                 // It stays a different bit from steward consent and never
                 // changes consent_status.
                 await ownerDb.applyOwnerElection(projectId, targetIdentity, electionAction,
-                  (await consentRequestId(form.get('handle') ?? '')) + '-election');
+                  requestId + '-election');
               }
             }
           } catch (error) {
@@ -312,7 +335,6 @@ export async function routeChatGptOAuth(
             }
             throw error;
           }
-          const approved = await oauth.approveConsent(authRequest, form.get('handle') ?? '', { scope: [scope] });
           const { redirectTo } = await oauth.completeAuthorization({
             request: approved.request,
             userId: targetIdentity,

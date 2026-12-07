@@ -73,6 +73,66 @@ very next enrolment request; it never touches steward consent.
   the real DDL has no expiry column.
 - `tests/review/lifecycle-scope-acceptance.test.ts` — AC-27 exemption plus an
   assertion that `/api/v1/enrol` reaches `requireEnrolAuthority(principal)`.
+- `tests/integration/enrolment-owner-handle-boundary.test.ts` — **real workerd +
+  real local D1**, the two accepted review corrections: (a) an invalid,
+  differently-bound or already-consumed approval handle is refused with **zero**
+  authority change — the tampered row is compared byte-for-byte before and after
+  the replay; (b) the owner withdraws a stale election from a **suspended** and
+  from a **retired** machine without an admin credential, electing still requires
+  an active machine, and reactivation restores transport (identity 200) but never
+  authority (enrolment still 403, no identity created); (c) withdrawing steward
+  consent on either surface downgrades `consent_status` and leaves the
+  independent `enrol_election` intact.
+- `tests/integration/enrolment-election-owner.test.ts` adds both withdrawal
+  boundaries to **both** storage profiles (sqlite and simulated D1).
+- `tests/integration/enrolment-migration-order.test.ts` — migration-first
+  deployment on a **populated** pre-0007 database, then the same running isolate
+  answering the new schema without a restart.
+
+## Approval-handle ordering
+
+The owner screen records up to three independent owner decisions: steward
+consent, the enrolment election, and later withdrawal of either. The approval
+handle is single use and is validated **and consumed before any durable write**,
+so with a correct owner passphrase but an invalid, expired, differently-bound or
+replayed handle, nothing is recorded. A failed handle therefore cannot leave a
+half-applied decision behind, and a decision that did apply consumed exactly one
+approval.
+
+## Withdrawal is never gated on the machine being alive
+
+Authority is withdrawn from durable state, so revocation must work while the
+machine is unreachable:
+
+- Electing requires an **active, non-admin** identity — authority is never
+  granted to a machine that is out of service.
+- Withdrawing requires only that the identity **exists**. A suspended or retired
+  machine can still hold a stale election, and the owner must be able to remove
+  it without an admin credential.
+- Reactivation restores the transport plane only. It never restores withdrawn
+  authority.
+- Steward withdrawal (owner screen or `DELETE` on the admin route) downgrades
+  `consent_status` in place and **preserves** the separate `enrol_election` bit,
+  because the two decisions are independent.
+
+## The simplest supported procedure
+
+1. **Operator, once.** Apply `0007` to the target D1, then deploy the Worker.
+2. **Owner, once per enroller.** Open the ordinary OAuth consent screen, leave
+   `steward` at `none`, set `elect` to `elect`, submit with the owner passphrase.
+   No admin credential and no new password are involved.
+3. **Machine enroller.** `POST /api/v1/enrol` with
+   `{ "id": "pi-new-agent", "name": "New Agent", "token": "<random>" }` using its
+   existing read/write credential. `201` returns the created identity;
+   replaying the same id and token returns `200 replayed`; a *different* token
+   for the same id is `409` and never takes the identity over.
+4. **Revoke** with `elect = withdraw` on the same screen (or the admin route).
+   It takes effect on the next request and works even while the enroller is
+   suspended or retired.
+
+Nothing expires and nothing needs renewing, so unattended enrolment runs with no
+owner intervention after step 2. The owner can only lose this capability by
+explicitly withdrawing it.
 
 ## Operator steps before any deploy
 
@@ -81,3 +141,16 @@ very next enrolment request; it never touches steward consent.
 2. Deploy the Worker.
 3. The access read path (`/api/v1/access/get`, `/api/v1/access/list`) selects the
    new columns, so a Worker deployed before the migration will fail those reads.
+
+Verified against the live staging database on 2026-12-07 (`wrangler d1 execute
+<switchboard-staging> --remote`, read-only): `access_bindings` still has exactly
+the six pre-0007 columns with one populated row, and `endpoint_status` already
+carries the widened `suspended` CHECK from 0005. The 0007 migration is therefore
+purely additive on populated data — the existing row keeps its steward consent
+and defaults to `enrol_election = 'none'`. There is no migration ledger table on
+staging, so apply 0007 **exactly once**; a second run fails with `duplicate
+column`, which is the intended guard rather than a retry signal. Note also that
+the checked-in `wrangler.toml` names a placeholder database
+(`switchboard-db` / `switchboard-local-id`); the live database is
+`switchboard-staging`, so the operator must deploy with the staging configuration
+rather than the repository default.

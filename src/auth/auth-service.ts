@@ -754,9 +754,14 @@ export class AuthService {
     if (actor.role !== 'admin' || !actor.scopes.includes('admin')) {
       throw new SwitchboardError('FORBIDDEN', 'Steward consent withdrawal requires an admin credential');
     }
+    // Same preservation rule as applyOwnerConsent: steward withdrawal clears the
+    // consent columns only, so the separate enrolment election on the same row
+    // survives an admin steward withdrawal.
     await this.db.execute(
-      `DELETE FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
-      [actor.projectId, identityId]
+      `UPDATE access_bindings
+          SET consent_status = 'none', consented_by = ?, request_id = ?
+        WHERE project_id = ? AND endpoint_id = ?`,
+      [actor.endpointId, 'steward-withdrawn-by:' + actor.endpointId, actor.projectId, identityId]
     );
     return { identity_id: identityId, consent_status: 'withdrawn' };
   }
@@ -860,9 +865,11 @@ export class AuthService {
    * touches consent_status / consented_by / request_id / created_at of an
    * existing steward row: an election can never be manufactured into steward
    * consent, and steward consent can never be read as an election. The target
-   * must be an existing, active, non-admin identity. Durable until explicitly
-   * withdrawn - no expiry and no inactivity timeout; withdrawal takes effect
-   * on the next enrolment request.
+   * must be an existing, active, non-admin identity; WITHDRAWAL deliberately
+   * has no such requirement, because a suspended or retired machine can still
+   * hold a stale election and the owner must always be able to take it away.
+   * Durable until explicitly withdrawn - no expiry and no inactivity timeout;
+   * withdrawal takes effect on the next enrolment request.
    */
   async applyOwnerElection(
     projectId: string,
@@ -873,10 +880,18 @@ export class AuthService {
     if (!requestId || requestId.length > 128) {
       throw new SwitchboardError('INVALID_INPUT', 'request_id is required (max 128 chars)');
     }
-    await this.requireEnrolElectionTarget(projectId, identityId);
     if (action === 'elect') {
+      // Electing GRANTS narrow machine-enroller authority, so the target must
+      // be an existing, active, non-admin identity.
+      await this.requireEnrolElectionTarget(projectId, identityId);
       await this.writeEnrolElection(projectId, identityId, 'owner-consent', requestId);
     } else {
+      // SWB-ENROL-002-ACCEPTANCE (defect 2): withdrawing REDUCES authority, so
+      // it must never be gated on the target being active. A suspended or
+      // retired machine can hold a stale election, and the owner has to be able
+      // to take it away - otherwise the only remaining revocation path is the
+      // admin credential this whole surface exists to make unnecessary.
+      await this.requireEnrolElectionIdentity(projectId, identityId);
       await this.db.execute(
         `UPDATE access_bindings
             SET enrol_election = 'none', enrol_elected_at = NULL,
@@ -961,6 +976,23 @@ export class AuthService {
         'FORBIDDEN',
         `Identity '${identityId}' is ${target.state}; elect only an active machine enroller`
       );
+    }
+  }
+
+  /**
+   * SWB-ENROL-002-ACCEPTANCE: withdrawal only requires that the identity
+   * exists. It deliberately ignores role and lifecycle state, because revoking
+   * a stale election from a suspended or retired machine is exactly when the
+   * owner most needs it. Only a genuinely unknown id is refused, so a typo
+   * cannot look like a successful revocation.
+   */
+  private async requireEnrolElectionIdentity(projectId: string, identityId: string): Promise<void> {
+    const target = await this.db.queryFirst<{ id: string }>(
+      `SELECT id FROM endpoints WHERE id = ? AND project_id = ?`,
+      [identityId, projectId]
+    );
+    if (!target) {
+      throw new SwitchboardError('NOT_FOUND', `Identity '${identityId}' not found in project`);
     }
   }
 
@@ -1588,9 +1620,15 @@ export class AuthService {
         [projectId, identityId, requestId, Date.now()]
       );
     } else {
+      // Withdrawing steward consent clears ONLY the consent columns. Deleting
+      // the row would also erase the INDEPENDENT enrolment election stored on
+      // it, silently revoking a different owner decision (defect 2's
+      // preservation requirement), so the row is kept and downgraded.
       await this.db.execute(
-        `DELETE FROM access_bindings WHERE project_id = ? AND endpoint_id = ?`,
-        [projectId, identityId]
+        `UPDATE access_bindings
+            SET consent_status = 'none', consented_by = 'owner-withdrawn', request_id = ?
+          WHERE project_id = ? AND endpoint_id = ?`,
+        [requestId, projectId, identityId]
       );
     }
     return {
