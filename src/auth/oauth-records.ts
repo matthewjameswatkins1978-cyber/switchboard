@@ -17,9 +17,15 @@ const nowSeconds = () => Math.floor(Date.now() / 1000);
 // This lifetime exceeds all registration records issued by that version.
 const legacyLifetime = 91 * DAY;
 const legacyDisabledAt = 'legacy_disabled_at';
+// Durable proof that the deadline-stamp retirement completed over every prefix.
+const retirementCompleteAt = 'retirement_complete_at';
 
 export class OAuthRecords {
   private readonly changes = new Map<string, RecordRow>();
+  // Set once the deadline-stamp retirement has completed over every prefix.
+  // Deferred to commit() so the marker lands in the same transaction as the
+  // migration writes it certifies (SWB-KV-001).
+  private retirementPending = false;
 
   static initialize(storage: DurableObjectStorage) {
     storage.sql.exec('CREATE TABLE IF NOT EXISTS oauth_record (name TEXT PRIMARY KEY, value TEXT, expiration INTEGER, metadata TEXT)');
@@ -104,22 +110,42 @@ export class OAuthRecords {
   }
 
   commit() {
-    if (!this.changes.size) return;
+    if (!this.changes.size && !this.retirementPending) return;
     const deadline = this.legacyDeadline;
     this.storage.transactionSync(() => {
       for (const row of this.changes.values()) {
         this.storage.sql.exec('INSERT OR REPLACE INTO oauth_record VALUES (?, ?, ?, ?)',
           row.name, row.value, row.expiration, row.metadata);
       }
+      if (this.retirementPending) {
+        this.storage.sql.exec('INSERT OR IGNORE INTO oauth_config VALUES (?, ?)',
+          retirementCompleteAt, nowSeconds());
+      }
       this.storage.sql.exec("DELETE FROM oauth_record WHERE expiration <= ? AND (name LIKE 'retry:%' OR ? >= ?)",
         nowSeconds(), nowSeconds(), deadline);
     });
+    this.retirementPending = false;
+  }
+
+  /** True once a complete retirement pass has been committed for this object. */
+  retirementComplete(): boolean {
+    return this.storage.sql.exec('SELECT value FROM oauth_config WHERE name = ?', retirementCompleteAt)
+      .toArray().length > 0;
+  }
+
+  /** Requests the completion marker; written atomically by the next commit(). */
+  markRetirementComplete() {
+    this.retirementPending = true;
   }
 }
 
 /** The subset of KV semantics the OAuth provider needs from a record store. */
 export interface OAuthRecordStore {
   hasAuthoritativeRecord?(name: string): boolean;
+  // Durable completion marker for the deadline-stamp retirement (SWB-KV-001).
+  // When present and true, the retirement scan is skipped entirely.
+  retirementComplete?(): boolean;
+  markRetirementComplete?(): void;
   get(name: string, options?: 'text' | 'json' | { type?: 'text' | 'json' }): Promise<unknown>;
   put(name: string, value: string, options?: { expiration?: number; expirationTtl?: number; metadata?: unknown }): Promise<void>;
   list(options?: { prefix?: string; cursor?: string; limit?: number }): Promise<{
@@ -142,6 +168,10 @@ const deadlineFields: [prefix: string, field: string][] = [
 ];
 
 export async function retireArbitraryExpiry(store: OAuthRecordStore): Promise<number> {
+  // The legacy namespace is immutable after cutover, so one complete pass is
+  // enough for the lifetime of the store. Without this guard every OAuth
+  // request re-enumerates both prefixes (SWB-KV-001).
+  if (store.retirementComplete?.()) return 0;
   const now = nowSeconds();
   let retired = 0;
   for (const [prefix, field] of deadlineFields) {
@@ -174,6 +204,8 @@ export async function retireArbitraryExpiry(store: OAuthRecordStore): Promise<nu
       cursor = page.list_complete ? undefined : page.cursor;
     } while (cursor);
   }
+  // Reached only when both prefixes scanned to completion without throwing.
+  store.markRetirementComplete?.();
   return retired;
 }
 
