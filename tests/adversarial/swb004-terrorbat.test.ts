@@ -420,6 +420,17 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
       `SELECT id FROM archived_messages WHERE id = 'msg-old-ack'`
     );
     expect(archivedMsg).toBeDefined();
+
+    // Hosted operational policy: remove aged deliveries regardless of status,
+    // retain fresh pending messages and preserve the archived evidence.
+    const aggressive = await runHousekeeping(db, { projectId, retentionDays: 1, liveDeliveryAgeDays: 7 });
+    expect(aggressive.archivedDeliveries).toBe(2);
+    const remaining = await db.query<{ message_id: string }>(
+      `SELECT message_id FROM message_deliveries WHERE project_id = ?`, [projectId]);
+    expect(remaining.map(d => d.message_id)).toEqual(['msg-fresh-unack']);
+    const expired = await db.queryFirst<{ status: string }>(
+      `SELECT status FROM archived_deliveries WHERE message_id = 'msg-stale-unack'`);
+    expect(expired?.status).toBe('DEAD_LETTER');
   });
 
   // 4. Dead-letter Management & Requeue

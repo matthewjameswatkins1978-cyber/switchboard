@@ -138,6 +138,8 @@ export default {
     const db = new D1Adapter(env.DB);
     await runHousekeeping(db, {
       projectId: env.PROJECT_ID,
+      retentionDays: 1,
+      liveDeliveryAgeDays: 7,
       maxItemsPerRun: 500,
     });
     // Hosted recovery uses an operator export stored outside the primary D1 database.
