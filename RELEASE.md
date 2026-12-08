@@ -33,7 +33,7 @@ The retirement runs once and records its completion in the OAuth store.
 
 ## Backup and archive policy
 
-Scheduled Worker housekeeping moves eligible acknowledged records into archive tables and retains dead letters for operator recovery. Archive data and idempotency watermarks remain in D1. Monitor their growth against the database allowance and review capacity before approaching the provider limit. Keep automated archive deletion disabled.
+Scheduled Worker housekeeping runs hourly at minute 10 (register and verify the live Cron Trigger after deployment; release configurations must preserve it). The hosted operational inbox archives acknowledged deliveries after one day and all deliveries after seven days, preserving archived evidence and replay identity. The direct operator housekeeping defaults remain unchanged. Archive data and idempotency watermarks remain in D1. Monitor their growth against the database allowance and review capacity before approaching the provider limit. Keep automated archive deletion disabled.
 
 Run the one-shot D1 exporter on an existing trusted host with Node 24 or newer, the reviewed checkout and `npm ci`. Use one pre-created private backup directory per database, outside the checkout, on encrypted storage with restrictive ACLs and a filesystem quota. Use low-privilege Cloudflare credentials scoped to the database's account and the permissions needed for export. Supply them through the scheduler's protected environment or the scheduled user's private Wrangler profile. Keep credentials out of command lines, configuration committed to Git, and logs.
 
