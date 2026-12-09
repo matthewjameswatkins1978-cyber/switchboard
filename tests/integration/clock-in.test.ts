@@ -158,9 +158,25 @@ describe('Universal enrolment + clock-in/out (SWB-CLOCK-IN-001)', () => {
       expect(stored?.request_token_hash).not.toBe(created.body.requestToken);
     });
 
-    it('duplicates and over-cap pending requests are refused; cap is bounded', async () => {
-      expect((await requestEnrol('dup-agent')).status).toBe(201);
-      expect((await requestEnrol('dup-agent')).status).toBe(409);
+    it('re-requesting supersedes an abandoned pending request; cap is bounded (ALPHA-002 retarget)', async () => {
+      // Retargeted by SWB-TERRORBATS-ALPHA-002: a duplicate pending request is
+      // no longer refused (that stranded agents who lost their request token);
+      // it supersedes the abandoned pending row. Invariant preserved: exactly
+      // one pending row per endpoint, decided requests stay final, cap bounded.
+      const first = await requestEnrol('dup-agent');
+      expect(first.status).toBe(201);
+      const second = await requestEnrol('dup-agent');
+      expect(second.status).toBe(201);
+      // Exactly one pending row, owned by the new token.
+      const rows = await db.query<{ id: number; status: string }>(
+        `SELECT id, status FROM enrolment_requests WHERE endpoint_id = 'dup-agent'`
+      );
+      expect(rows.filter((r) => r.status === 'pending')).toHaveLength(1);
+      // The superseded token is dead: polling it fails closed.
+      const dead = await poll(first.body.requestToken);
+      expect(dead.status).toBe(404);
+      // And the live token still polls as pending.
+      expect((await poll(second.body.requestToken)).status).toBe(200);
 
       // Fill the pending cap; the next one is refused, decided ones don't count.
       const cap = (AuthService as any).MAX_PENDING_ENROLMENT_REQUESTS_PER_PROJECT as number;

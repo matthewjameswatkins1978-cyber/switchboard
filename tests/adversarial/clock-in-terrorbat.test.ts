@@ -260,12 +260,14 @@ describe('TERRORBATS: SWB-CLOCK-IN-001 attack campaign', () => {
     });
     await request('POST', '/api/v1/clock-in', loginToken, {});
 
-    // Backdate the heartbeat past the stale threshold (DEFAULT 180s) — the
-    // kind of lie a crashed client leaves behind.
+    // Backdate the heartbeat past the stale threshold — the kind of lie a
+    // crashed client leaves behind. (ALPHA-002 retarget: the threshold moved
+    // from 180s to 900s so healthy backoff-advised agents never go stale;
+    // the backdate is scaled to stay decisively past it.)
     await db.execute(
       `UPDATE endpoint_status SET last_heartbeat_at = ?, updated_at = ?
        WHERE endpoint_id = 'stale-agent-1'`,
-      [Date.now() - 600_000, Date.now() - 600_000]
+      [Date.now() - 1_000_000, Date.now() - 1_000_000]
     );
     const board = await service.getBoard((await authService.authenticate(adminToken)) as any);
     const record = board.endpoints.find((e) => e.endpointId === 'stale-agent-1');
@@ -292,14 +294,21 @@ describe('TERRORBATS: SWB-CLOCK-IN-001 attack campaign', () => {
     await request('POST', '/api/v1/clock-out', loginToken, { note: 'brb' });
     await request('POST', '/api/v1/clock-in', loginToken, {});
 
-    // Every re-redemption attempt still fails; no second credential appears.
-    for (const t of ['burn-token-01234567890123', 'burn-retry-012345678901']) {
-      const again = await request('POST', '/api/v1/enrol/redeem', null, {
-        requestToken: created.body.requestToken,
-        token: t,
-      });
-      expect([403, 409]).toContain(again.status);
-    }
+    // (ALPHA-002 retarget) A spent token can never mint new authority:
+    // replaying the exact redeemed identity+token returns the enrolled state
+    // (response-loss recovery — no second credential, no second endpoint),
+    // while any foreign client token is refused as before.
+    const replay = await request('POST', '/api/v1/enrol/redeem', null, {
+      requestToken: created.body.requestToken,
+      token: 'burn-token-01234567890123',
+    });
+    expect(replay.status).toBe(201);
+    expect(replay.body).toMatchObject({ endpointId: 'burn-agent-1', status: 'enrolled', clockInRequired: true });
+    const foreign = await request('POST', '/api/v1/enrol/redeem', null, {
+      requestToken: created.body.requestToken,
+      token: 'burn-retry-012345678901',
+    });
+    expect([403, 409]).toContain(foreign.status);
     const creds = await db.query(
       `SELECT token_hash FROM credentials WHERE endpoint_id = 'burn-agent-1'`
     );

@@ -1,5 +1,5 @@
 import type { DatabaseSession } from '../db/database.js';
-import type { AuthPrincipal, EndpointRole } from '../core/types.js';
+import type { AuthPrincipal, EndpointRole, EndpointState } from '../core/types.js';
 import { SwitchboardError } from '../core/errors.js';
 import { hasScope } from '../core/authorize.js';
 
@@ -862,24 +862,37 @@ export class AuthService {
         'Too many pending enrolment requests for this project; wait for the owner to decide existing ones'
       );
     }
-    const duplicate = await this.db.queryFirst<{ id: number }>(
-      `SELECT id FROM enrolment_requests WHERE project_id = ? AND endpoint_id = ? AND status = 'pending'`,
+    // ALPHA-002 (response-loss resilience): a requester that lost its request
+    // token, or a client that abandoned a pending request, must never be
+    // permanently stranded behind its own stale pending row. Re-requesting
+    // by the same project+endpoint supersedes the abandoned pending request
+    // (it carries no access and its token is only a hash); decided requests
+    // stay final history. The partial unique index
+    // idx_enrolment_requests_pending makes this race-free under concurrency.
+    await this.db.execute(
+      `DELETE FROM enrolment_requests
+       WHERE project_id = ? AND endpoint_id = ? AND status = 'pending'`,
       [input.projectId, input.endpointId]
     );
-    if (duplicate) {
-      throw new SwitchboardError(
-        'CONFLICT',
-        `A pending enrolment request for '${input.endpointId}' already exists in project '${input.projectId}'`
-      );
-    }
     const requestToken = randomSecret();
     const requestTokenHash = await sha256(requestToken);
-    const result = await this.db.execute(
-      `INSERT INTO enrolment_requests
-       (project_id, endpoint_id, name, reason, status, request_token_hash, requested_at)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
-      [input.projectId, input.endpointId, input.name, input.reason ?? null, requestTokenHash, Date.now()]
-    );
+    let result;
+    try {
+      result = await this.db.execute(
+        `INSERT INTO enrolment_requests
+         (project_id, endpoint_id, name, reason, status, request_token_hash, requested_at)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+        [input.projectId, input.endpointId, input.name, input.reason ?? null, requestTokenHash, Date.now()]
+      );
+    } catch (err) {
+      if (isConstraintError(err)) {
+        throw new SwitchboardError(
+          'CONFLICT',
+          `A concurrent enrolment request for '${input.endpointId}' was just created; retry shortly`
+        );
+      }
+      throw err;
+    }
     return { requestId: Number(result.lastInsertRowid ?? 0), requestToken };
   }
 
@@ -1016,7 +1029,7 @@ export class AuthService {
    */
   async redeemEnrolmentRequest(
     input: { requestToken: string; token: string; name?: string }
-  ): Promise<{ endpointId: string; projectId: string; status: 'enrolled'; state: 'offline'; clockInRequired: true }> {
+  ): Promise<{ endpointId: string; projectId: string; status: 'enrolled'; state: EndpointState; clockInRequired: true }> {
     const requestTokenHash = await sha256(input.requestToken);
     const row = await this.db.queryFirst<{
       id: number;
@@ -1034,6 +1047,32 @@ export class AuthService {
       throw new SwitchboardError('NOT_FOUND', 'Unknown enrolment request token');
     }
     if (row.status !== 'approved' || row.redeemed_at !== null) {
+      // ALPHA-002 (response-loss resilience): if THIS request was already
+      // redeemed and the presenting client token IS the durable credential
+      // it produced, the agent merely lost the first response — replay the
+      // success (with the identity's current state) instead of stranding a
+      // legitimate agent behind its own completed enrolment. Anything else
+      // fails closed with the same indistinguishable refusal as before.
+      if (row.status === 'approved' && row.redeemed_at !== null) {
+        const replayTokenHash = await sha256(input.token);
+        const replayCred = await this.db.queryFirst<{ endpoint_id: string; revoked: number }>(
+          `SELECT endpoint_id, revoked FROM credentials WHERE token_hash = ?`,
+          [replayTokenHash]
+        );
+        if (replayCred && replayCred.endpoint_id === row.endpoint_id && replayCred.revoked === 0) {
+          const stateRow = await this.db.queryFirst<{ state: string }>(
+            `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+            [row.endpoint_id, row.project_id]
+          );
+          return {
+            endpointId: row.endpoint_id,
+            projectId: row.project_id,
+            status: 'enrolled',
+            state: (stateRow?.state ?? 'offline') as EndpointState,
+            clockInRequired: true,
+          };
+        }
+      }
       // Indistinguishable refusal: a denied request and a consumed one fail
       // closed with the same typed error.
       throw new SwitchboardError(
@@ -1145,7 +1184,7 @@ export class AuthService {
       }
     }
 
-    return { endpointId, projectId, status, state: 'offline', clockInRequired: true };
+    return { endpointId, projectId, status, state: 'offline' as EndpointState, clockInRequired: true };
   }
   /**
    * SWB-ENROL-002: OWNER action recording the separate enrolment election.

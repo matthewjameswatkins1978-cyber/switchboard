@@ -67,11 +67,13 @@ describe('Adaptive Communication Timings', () => {
   });
 
   it('detects stale presence when heartbeats are missed past threshold', () => {
+    // ALPHA-002 retarget: threshold moved 180s -> 900s (budget-governor
+    // backoff can advise 540s gaps; healthy idle agents must never cross it).
     const now = 1000000;
-    const freshHb = now - 60000; // 60s ago (< 180s)
+    const freshHb = now - 540000; // 540s ago — worst advised sync gap
     expect(isPresenceStale(freshHb, now)).toBe(false);
 
-    const staleHb = now - 181000; // 181s ago (> 180s)
+    const staleHb = now - 901000; // 901s ago (> 900s)
     expect(isPresenceStale(staleHb, now)).toBe(true);
   });
 });

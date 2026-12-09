@@ -82,6 +82,9 @@ CREATE TABLE IF NOT EXISTS message_deliveries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_status ON message_deliveries(project_id, recipient_id, status);
+CREATE INDEX IF NOT EXISTS idx_deliveries_unacked
+  ON message_deliveries (project_id, recipient_id)
+  WHERE status != 'ACKNOWLEDGED';
 CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_seq ON message_deliveries(project_id, recipient_id, sequence);
 
 CREATE TABLE IF NOT EXISTS endpoint_status (
@@ -92,7 +95,8 @@ CREATE TABLE IF NOT EXISTS endpoint_status (
   revision INTEGER NOT NULL DEFAULT 1,
   last_heartbeat_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  updated_by TEXT NOT NULL
+  updated_by TEXT NOT NULL,
+  receiving INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -317,6 +321,10 @@ CREATE TABLE IF NOT EXISTS enrolment_requests (
 
 CREATE INDEX IF NOT EXISTS idx_enrolment_requests_project
   ON enrolment_requests (project_id, status);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_enrolment_requests_pending
+  ON enrolment_requests (project_id, endpoint_id)
+  WHERE status = 'pending';
 `;
 
 export async function initializeSchema(db: DatabaseSession): Promise<void> {
@@ -325,6 +333,7 @@ export async function initializeSchema(db: DatabaseSession): Promise<void> {
   await ensureEnrolmentElection(db);
   await ensureUsageDayWindow(db);
   await ensureEnrolmentRequests(db);
+  await ensurePresenceReceiving(db);
 }
 
 /**
@@ -355,6 +364,32 @@ export async function ensureEnrolmentRequests(db: DatabaseSession): Promise<bool
   await db.execute(
     `CREATE INDEX IF NOT EXISTS idx_enrolment_requests_project
        ON enrolment_requests (project_id, status)`
+  );
+  await db.execute(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_enrolment_requests_pending
+       ON enrolment_requests (project_id, endpoint_id)
+       WHERE status = 'pending'`
+  );
+  return true;
+}
+
+/**
+ * 0010 (SWB-TERRORBATS-ALPHA-002): truthful assignability. `receiving`
+ * records the client's declared receive readiness, set by clock-in; every
+ * assignability surface also re-checks a live credential with 'read' scope.
+ * Additive column on databases created before 0010; defaults to 0, so an
+ * identity that never announced receiving readiness is never assignable.
+ */
+export async function ensurePresenceReceiving(db: DatabaseSession): Promise<boolean> {
+  const row = await db.queryFirst<{ sql: string | null }>(
+    `SELECT sql FROM sqlite_master WHERE name = 'endpoint_status'`
+  );
+  if (!row?.sql || row.sql.includes('receiving')) return false;
+  await db.execute(`ALTER TABLE endpoint_status ADD COLUMN receiving INTEGER NOT NULL DEFAULT 0`);
+  await db.execute(
+    `CREATE INDEX IF NOT EXISTS idx_deliveries_unacked
+       ON message_deliveries (project_id, recipient_id)
+       WHERE status != 'ACKNOWLEDGED'`
   );
   return true;
 }
@@ -434,6 +469,10 @@ export async function ensureSuspendedState(db: DatabaseSession): Promise<boolean
     `SELECT sql FROM sqlite_master WHERE name = 'endpoint_status'`
   );
   if (row?.sql?.includes("'suspended'")) return false;
+  // ALPHA-002: the rebuild carries the current shape of endpoint_status,
+  // including the receiving column (defaulting legacy rows to 0 — an
+  // identity that never announced receiving readiness is not assignable)
+  // and the unacked-delivery partial index.
   await db.execute(`CREATE TABLE endpoint_status_new (
   endpoint_id TEXT PRIMARY KEY REFERENCES endpoints(id) ON DELETE CASCADE,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -442,8 +481,14 @@ export async function ensureSuspendedState(db: DatabaseSession): Promise<boolean
   revision INTEGER NOT NULL DEFAULT 1,
   last_heartbeat_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  updated_by TEXT NOT NULL
+  updated_by TEXT NOT NULL,
+  receiving INTEGER NOT NULL DEFAULT 0
 )`);
+  await db.execute(
+    `CREATE INDEX IF NOT EXISTS idx_deliveries_unacked
+       ON message_deliveries (project_id, recipient_id)
+       WHERE status != 'ACKNOWLEDGED'`
+  );
   await db.execute(`INSERT INTO endpoint_status_new
   (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
   SELECT endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by

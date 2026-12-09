@@ -24,5 +24,6 @@ CREATE TABLE IF NOT EXISTS enrolment_requests (
   redeemed_at INTEGER
 );
 
-CREATE INDEX IF NOT EXISTS idx_enrolment_requests_project
-  ON enrolment_requests (project_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_enrolment_requests_pending
+  ON enrolment_requests (project_id, endpoint_id)
+  WHERE status = 'pending';

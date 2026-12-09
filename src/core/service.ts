@@ -82,6 +82,33 @@ export async function computeEnvelopeHash(input: OutgoingMessageInput): Promise<
 }
 
 /**
+ * Live, server-side receive gate (ALPHA-002): at least one unexpired,
+ * unrevoked credential for this identity currently carries the 'read'
+ * scope. Module-level so it is never mistaken for a public operation;
+ * called on every assignability surface so permission changes after
+ * clock-in are reflected without waiting for the next clock-in.
+ */
+async function hasLiveReadScope(
+  db: DatabaseSession,
+  projectId: string,
+  endpointId: string,
+  now = Date.now()
+): Promise<boolean> {
+  const rows = await db.query<{ scopes: string; revoked: number; expires_at: number | null }>(
+    `SELECT scopes, revoked, expires_at FROM credentials
+     WHERE project_id = ? AND endpoint_id = ? AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?)`,
+    [projectId, endpointId, now]
+  );
+  return rows.some((r) => {
+    try {
+      return (JSON.parse(r.scopes) as string[]).includes('read');
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
  * Lifecycle transition guard shared by updateStatus and the sync inline
  * status path. Lifecycle states are set only through the suspend / retire
  * operations: presence updates may neither enter them nor leave them.
@@ -1164,13 +1191,20 @@ export class SwitchboardService {
   }
 
   /**
-   * List endpoints in project and check stale presence
+   * List endpoints in project and check stale presence.
+   *
+   * ALPHA-002 (truthful assignability): an identity appears assignable only
+   * when it holds ALL of — agent role, available state, fresh presence, a
+   * declared-and-accepted receive announcement (endpoint_status.receiving,
+   * set by clock-in) and a live server-side credential carrying the 'read'
+   * scope. The scope check re-resolves durable credential state on every
+   * read, so permission changes after clock-in take effect immediately.
    */
   async listEndpoints(principal: AuthPrincipal): Promise<EndpointStatusRecord[]> {
     requireOp(principal, 'listEndpoints');
     const rows = await this.db.query<any>(
       `SELECT e.id as endpoint_id, e.project_id, e.role, s.state, s.description,
-              s.revision, s.last_heartbeat_at, s.updated_at, s.updated_by
+              s.revision, s.last_heartbeat_at, s.updated_at, s.updated_by, s.receiving
        FROM endpoints e
        LEFT JOIN endpoint_status s ON e.id = s.endpoint_id AND e.project_id = s.project_id
        WHERE e.project_id = ?
@@ -1178,16 +1212,32 @@ export class SwitchboardService {
       [principal.projectId]
     );
 
+    const credRows = await this.db.query<{ endpoint_id: string; scopes: string }>(
+      `SELECT endpoint_id, scopes FROM credentials
+       WHERE project_id = ? AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?)`,
+      [principal.projectId, Date.now()]
+    );
+    const liveReadScopes = new Set<string>();
+    for (const c of credRows) {
+      try {
+        if ((JSON.parse(c.scopes) as string[]).includes('read')) liveReadScopes.add(c.endpoint_id);
+      } catch {
+        // unparseable scope grant proves nothing — fail closed
+      }
+    }
+
     const now = Date.now();
     return rows.map((r) => {
       const lastHb = r.last_heartbeat_at ?? r.updated_at ?? 0;
       const stale = isPresenceStale(lastHb, now);
       const state = stale && r.state !== 'offline' ? 'stale' : r.state ?? 'available';
+      const receiving = Boolean(r.receiving) && liveReadScopes.has(r.endpoint_id);
       return {
         endpointId: r.endpoint_id,
         projectId: r.project_id,
         role: r.role,
-        assignable: r.role === 'agent' && state === 'available' && !stale,
+        assignable: r.role === 'agent' && state === 'available' && !stale && receiving,
+        receiving,
         state,
         description: r.description ?? null,
         revision: r.revision ?? 1,
@@ -1200,14 +1250,19 @@ export class SwitchboardService {
   }
 
   /**
-   * Get single endpoint status
+   * Get single endpoint status. Assignability uses the same full gate as
+   * listEndpoints (role + available + fresh presence + declared receiving +
+   * live 'read' credential), so a single-endpoint view can never disagree
+   * with the board.
    */
   async getStatus(principal: AuthPrincipal, endpointId: string): Promise<EndpointStatusRecord> {
     requireOp(principal, 'getStatus');
     const row = await this.db.queryFirst<any>(
-      `SELECT endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by
-       FROM endpoint_status
-       WHERE endpoint_id = ? AND project_id = ?`,
+      `SELECT s.endpoint_id, s.project_id, s.state, s.description, s.revision,
+              s.last_heartbeat_at, s.updated_at, s.updated_by, s.receiving, e.role
+       FROM endpoint_status s
+       JOIN endpoints e ON e.id = s.endpoint_id AND e.project_id = s.project_id
+       WHERE s.endpoint_id = ? AND s.project_id = ?`,
       [endpointId, principal.projectId]
     );
 
@@ -1217,10 +1272,12 @@ export class SwitchboardService {
 
     const now = Date.now();
     const stale = isPresenceStale(row.last_heartbeat_at, now);
+    const receiving = Boolean(row.receiving) && (await hasLiveReadScope(this.db, principal.projectId, endpointId, now));
 
     return {
       endpointId: row.endpoint_id,
       projectId: row.project_id,
+      role: row.role,
       state: stale && row.state !== 'offline' ? 'stale' : row.state,
       description: row.description,
       revision: row.revision,
@@ -1228,6 +1285,8 @@ export class SwitchboardService {
       updatedAt: row.updated_at,
       updatedBy: row.updated_by,
       isStale: stale,
+      receiving,
+      assignable: row.role === 'agent' && row.state === 'available' && !stale && receiving,
     };
   }
 
@@ -1287,27 +1346,72 @@ export class SwitchboardService {
   }
 
   /**
-   * SWB-CLOCK-IN-001: clock-in establishes real availability. Enrolled or
-   * connected is NOT ready — the identity announces itself available here
-   * (or via the piggybacked statusUpdate the client runtime already sends)
-   * and only then becomes assignable to dispatchers and peers. Reuses the
-   * standard status path so lifecycle guards apply: a suspended or retired
-   * identity cannot clock in, and a clock-out from any presence state lands
-   * on 'offline' without touching credentials, grants or mailbox contents.
+   * SWB-CLOCK-IN-001 + ALPHA-002: clock-in establishes real availability.
+   * Reuses the standard status path so lifecycle guards apply (suspended or
+   * retired identities cannot clock in). Two Alpha-002 corrections:
+   *
+   * 1. Active work is preserved. Reconnecting must never overwrite busy,
+   *    blocked or waiting states while an assignment is unresolved; the
+   *    reconnect refreshes presence and keeps the working state. Only
+   *    offline, absent or stale presence transitions to available.
+   * 2. Receiving readiness is declared AND proven. The clock-in act is the
+   *    client's receive-route announcement (a client that has NOT
+   *    established a receive route downgrades it with receiving:false),
+   *    and the server independently requires a live credential with 'read'
+   *    scope — an authenticated identity alone is not evidence of
+   *    readiness, and a write-only credential can never receive.
    */
-  async clockIn(principal: AuthPrincipal): Promise<ClockInResult> {
+  async clockIn(principal: AuthPrincipal, input?: { receiving?: boolean }): Promise<ClockInResult> {
     requireOp(principal, 'clockIn');
-    const status = await this.updateStatus(principal, {
-      state: 'available',
-      description: 'Clocked in',
+    const declared = input?.receiving !== false;
+    const hasReadScope = await hasLiveReadScope(this.db, principal.projectId, principal.endpointId);
+    const receiving = declared && hasReadScope;
+
+    const now = Date.now();
+    const result = await this.db.transaction(async (tx) => {
+      const existing = await tx.queryFirst<{ state: string | null }>(
+        `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+        [principal.endpointId, principal.projectId]
+      );
+      const lifecycle = statusTransitionError(existing?.state ?? null, 'available');
+      if (lifecycle) throw new SwitchboardError(lifecycle.code, lifecycle.message);
+      const activeWork =
+        existing?.state === 'busy' || existing?.state === 'blocked' || existing?.state === 'waiting';
+      const state = activeWork ? (existing!.state as EndpointState) : 'available';
+      const description = activeWork ? 'Reconnected; active work preserved' : 'Clocked in';
+      await tx.execute(
+        `INSERT INTO endpoint_status
+         (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by, receiving)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+         ON CONFLICT(endpoint_id) DO UPDATE SET
+           state = excluded.state,
+           description = excluded.description,
+           revision = endpoint_status.revision + 1,
+           last_heartbeat_at = excluded.last_heartbeat_at,
+           updated_at = excluded.updated_at,
+           updated_by = excluded.updated_by,
+           receiving = excluded.receiving`,
+        [
+          principal.endpointId,
+          principal.projectId,
+          state,
+          description,
+          now,
+          now,
+          principal.endpointId,
+          receiving ? 1 : 0,
+        ]
+      );
+      return state;
     });
+
     return {
       endpointId: principal.endpointId,
       projectId: principal.projectId,
-      state: status.state,
-      receiving: principal.scopes.includes('read'),
-      assignable: principal.role === 'agent' && status.state === 'available' && !status.isStale,
-      clockedInAt: Date.now(),
+      state: result,
+      receiving,
+      assignable: principal.role === 'agent' && result === 'available' && receiving,
+      clockedInAt: now,
     };
   }
 
@@ -1324,16 +1428,22 @@ export class SwitchboardService {
       state: 'offline',
       description: note ? `Clocked out: ${note}` : 'Clocked out',
     });
+    // Bounded count (ALPHA-002): a heavy mailbox must not turn clock-out
+    // into a full-table scan. The value is capped at 100 — 100 means "at
+    // least 100 outstanding deliveries".
     const unacked = await this.db.queryFirst<{ cnt: number }>(
-      `SELECT COUNT(*) AS cnt FROM message_deliveries
-       WHERE project_id = ? AND recipient_id = ? AND status != 'ACKNOWLEDGED'`,
+      `SELECT COUNT(*) AS cnt FROM (
+         SELECT 1 FROM message_deliveries
+         WHERE project_id = ? AND recipient_id = ? AND status != 'ACKNOWLEDGED'
+         LIMIT 101
+       )`,
       [principal.projectId, principal.endpointId]
     );
     return {
       endpointId: principal.endpointId,
       projectId: principal.projectId,
       state: status.state,
-      unackedDeliveries: unacked?.cnt ?? 0,
+      unackedDeliveries: Math.min(unacked?.cnt ?? 0, 100),
       clockedOutAt: Date.now(),
     };
   }

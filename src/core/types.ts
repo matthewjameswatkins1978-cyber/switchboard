@@ -100,16 +100,29 @@ export interface EndpointStatusRecord {
    * ready: assignable is true only for agent identities whose announced state
    * is 'available' and whose presence is not stale. Undefined on pre-update
    * records and import payloads, so old consumers are unaffected.
+   *
+   * ALPHA-002 (truthful assignability): assignable additionally requires a
+   * declared-and-accepted receive announcement (receiving) and a live
+   * server-side credential carrying the 'read' scope — a write-only agent
+   * or one that never established a receive route is never assignable.
    */
   role?: EndpointRole;
   assignable?: boolean;
+  /**
+   * ALPHA-002: true only when the identity's clock-in receive declaration
+   * is accepted AND a live credential currently carries the 'read' scope.
+   * Re-resolved from durable state on every read. Undefined on pre-update
+   * records and import payloads.
+   */
+  receiving?: boolean;
 }
 
 /**
  * SWB-CLOCK-IN-001: clock-in establishes real availability. Enrolled or
  * connected is not ready — only an explicit clock-in (or the piggybacked
  * statusUpdate it replaces) makes an identity assignable. Receiving reports
- * whether the identity's current grant can read its mailbox.
+ * the accepted receive readiness: the clock-in declaration AND a live
+ * 'read'-scoped credential, re-resolved server-side (ALPHA-002).
  */
 export interface ClockInResult {
   endpointId: string;
@@ -125,6 +138,7 @@ export interface ClockInResult {
  * only withdraws availability (state 'offline'); tokens, grants and mailbox
  * contents are untouched, and the unacked-delivery count is returned so the
  * agent can drain before going quiet. Clocking out never expires anything.
+ * ALPHA-002: the count is bounded — capped at 100; 100 means "at least 100".
  */
 export interface ClockOutResult {
   endpointId: string;

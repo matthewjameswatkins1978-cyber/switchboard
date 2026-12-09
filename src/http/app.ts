@@ -521,7 +521,16 @@ export function createSwitchboardApp(deps: AppDependencies) {
   app.post('/api/v1/clock-in', async (c) => {
     const principal = await requirePrincipal(c);
     requireOp(principal, 'clockIn');
-    const result = await svc.clockIn(principal);
+    // ALPHA-002: the clock-in act is the client's receive-route
+    // announcement. A client that has NOT established a receive route
+    // downgrades it explicitly with {"receiving": false}; the server still
+    // independently requires a live 'read'-scoped credential.
+    const body = await c.req.json().catch(() => ({}));
+    const receiving = body?.receiving;
+    if (receiving !== undefined && typeof receiving !== 'boolean') {
+      throw new SwitchboardError('INVALID_INPUT', 'receiving must be a boolean when provided');
+    }
+    const result = await svc.clockIn(principal, receiving === undefined ? undefined : { receiving });
     return c.json(result);
   });
 
