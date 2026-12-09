@@ -51,8 +51,8 @@ async function chargeInboxRead(
   const actual = metrics?.rowsRead;
   const delta = {
     requests: 1,
-    rowsRead: actual ?? estimatedRows,
-    rowsReadEstimated: actual === undefined,
+    rowsRead: metrics?.rowsReadEstimated ? Math.max(actual ?? 0, estimatedRows) : actual ?? estimatedRows,
+    rowsReadEstimated: actual === undefined || metrics?.rowsReadEstimated === true,
   };
   const budget = BudgetManager.getInstance();
   if (!withAdvice) {
@@ -524,7 +524,7 @@ export class SwitchboardService {
               errors.push({
                 id: msg.id,
                 code: 'THROTTLED',
-                message: `Monthly resource budget for project '${principal.projectId}' exceeded (${budgetReport.highestPercent}%). Throttling non-urgent operations.`,
+                message: `Daily resource budget for project '${principal.projectId}' exceeded (${budgetReport.highestPercent}%). Throttling non-urgent operations.`,
               });
               continue;
             }
@@ -801,8 +801,10 @@ export class SwitchboardService {
       // Prefer the store's own rows_read for this request; fall back to the
       // inbound count as a labelled estimate rather than claiming zero cost.
       const queryMetrics = this.db.takeQueryMetrics?.();
-      const syncRowsRead = queryMetrics?.rowsRead ?? result.inboundMessages.length;
-      const syncRowsReadEstimated = queryMetrics?.rowsRead === undefined;
+      const syncRowsRead = queryMetrics?.rowsReadEstimated
+        ? Math.max(queryMetrics.rowsRead ?? 0, result.inboundMessages.length)
+        : queryMetrics?.rowsRead ?? result.inboundMessages.length;
+      const syncRowsReadEstimated = queryMetrics?.rowsRead === undefined || queryMetrics.rowsReadEstimated === true;
 
       this.metrics.recordOperation({
         operation: 'sync',

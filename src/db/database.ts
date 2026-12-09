@@ -21,6 +21,8 @@ export interface DatabaseSession {
 }
 
 export interface QueryMetrics {
+  /** True when the read total includes estimates for statements without metadata. */
+  rowsReadEstimated?: boolean;
   rowsRead?: number;
   rowsWritten?: number;
 }
