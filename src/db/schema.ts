@@ -170,6 +170,10 @@ CREATE TABLE IF NOT EXISTS usage_accounting (
   max_requests INTEGER NOT NULL DEFAULT 3000000,
   max_rows_written INTEGER NOT NULL DEFAULT 3000000,
   max_storage_bytes INTEGER NOT NULL DEFAULT 500000000,
+  max_rows_read INTEGER NOT NULL DEFAULT 2000000,
+  day_start_at INTEGER NOT NULL DEFAULT 0,
+  last_status TEXT,
+  rows_read_estimated INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 
@@ -302,6 +306,50 @@ export async function initializeSchema(db: DatabaseSession): Promise<void> {
   await db.exec(SCHEMA_SQL);
   await ensureSuspendedState(db);
   await ensureEnrolmentElection(db);
+  await ensureUsageDayWindow(db);
+}
+
+/**
+ * SWB-ECON-GOV-001: free-tier counters are daily, but usage_accounting was
+ * created with 30-day semantics and no read budget at all. Additive repair for
+ * an existing database: new columns only, then two compatibility corrections.
+ *
+ *  - Limits were monthly (3,000,000 = 100k/day x 30). Only values still at that
+ *    untouched legacy default are rewritten to the daily figure; an operator's
+ *    deliberately customised cap is never silently rescaled.
+ *  - A month of counters cannot be attributed to a single day, so the window is
+ *    anchored at the row's last update and the normal UTC rollover zeroes the
+ *    flows on first read. Nothing is deleted and the error direction is safe:
+ *    a fresh window under-reports rather than throttling on month-old usage.
+ *
+ * Storage stays a gauge and is never reset.
+ */
+export async function ensureUsageDayWindow(db: DatabaseSession): Promise<boolean> {
+  const row = await db.queryFirst<{ sql: string | null }>(
+    `SELECT sql FROM sqlite_master WHERE name = 'usage_accounting'`
+  );
+  if (!row?.sql) return false;
+
+  let changed = false;
+  const add = async (marker: string, ddl: string): Promise<void> => {
+    if (row.sql!.includes(marker)) return;
+    await db.execute(`ALTER TABLE usage_accounting ADD COLUMN ${ddl}`);
+    changed = true;
+  };
+
+  await add('max_rows_read', 'max_rows_read INTEGER NOT NULL DEFAULT 2000000');
+  await add('day_start_at', 'day_start_at INTEGER NOT NULL DEFAULT 0');
+  await add('last_status', 'last_status TEXT');
+  await add('rows_read_estimated', 'rows_read_estimated INTEGER NOT NULL DEFAULT 0');
+
+  if (changed) {
+    await db.execute(`UPDATE usage_accounting SET max_requests = 100000 WHERE max_requests = 3000000`);
+    await db.execute(`UPDATE usage_accounting SET max_rows_written = 100000 WHERE max_rows_written = 3000000`);
+    await db.execute(
+      `UPDATE usage_accounting SET day_start_at = (updated_at / 86400000) * 86400000 WHERE day_start_at = 0`
+    );
+  }
+  return changed;
 }
 
 /**

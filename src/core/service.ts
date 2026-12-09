@@ -31,6 +31,36 @@ import { sha256 } from '../auth/auth-service.js';
 import { calculateRecommendedNextSync, isPresenceStale, DEFAULT_TIMINGS } from './timings.js';
 import { MetricsCollector } from './metrics.js';
 import { BudgetManager } from '../operations/budget.js';
+
+/**
+ * SWB-ECON-GOV-001: charge one inbox read at its real cost when the store
+ * reports it (D1 does), otherwise at a labelled estimate of the rows the read
+ * actually touched. Exactly one row update per read, independent of mailbox
+ * size; nothing is written for presence, cursor position or acknowledgement.
+ *
+ * A module function rather than a method: the default-deny scope guard treats
+ * every prototype method as a public operation, and this is not one.
+ */
+async function chargeInboxRead(
+  db: DatabaseSession,
+  principal: AuthPrincipal,
+  estimatedRows: number,
+  withAdvice = false
+): Promise<{ recommendedNextPollMs: number } | undefined> {
+  const metrics = db.takeQueryMetrics?.();
+  const actual = metrics?.rowsRead;
+  const delta = {
+    requests: 1,
+    rowsRead: actual ?? estimatedRows,
+    rowsReadEstimated: actual === undefined,
+  };
+  const budget = BudgetManager.getInstance();
+  if (!withAdvice) {
+    await budget.recordUsage(db, principal.projectId, delta);
+    return undefined;
+  }
+  return await budget.chargeAndAdvise(db, principal.projectId, delta);
+}
 import type { BackupStorage } from '../operations/backup-storage.js';
 import { FileBackupStorage } from '../operations/backup-storage.js';
 
@@ -157,6 +187,27 @@ export class SwitchboardService {
   /**
    * Decodes an opaque cursor string into a numeric sequence
    */
+  /**
+   * Strict form for caller-supplied input: null instead of 0 when the value is
+   * not a cursor this server could have issued. Accepts the opaque token and a
+   * plain numeric string (the legacy tolerance), and nothing else.
+   */
+  decodeCursorStrict(cursorStr?: string): number | null {
+    if (typeof cursorStr !== 'string' || cursorStr.trim() === '') return null;
+    const toSeq = (value: unknown): number | null => {
+      const num = Number(value);
+      return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : null;
+    };
+    try {
+      const json = typeof Buffer !== 'undefined'
+        ? Buffer.from(cursorStr, 'base64').toString('utf8')
+        : atob(cursorStr);
+      return toSeq((JSON.parse(json) as { seq?: unknown }).seq);
+    } catch {
+      return toSeq(cursorStr);
+    }
+  }
+
   decodeCursor(cursorStr?: string): number {
     if (!cursorStr) return 0;
     try {
@@ -747,17 +798,24 @@ export class SwitchboardService {
         };
       });
 
+      // Prefer the store's own rows_read for this request; fall back to the
+      // inbound count as a labelled estimate rather than claiming zero cost.
+      const queryMetrics = this.db.takeQueryMetrics?.();
+      const syncRowsRead = queryMetrics?.rowsRead ?? result.inboundMessages.length;
+      const syncRowsReadEstimated = queryMetrics?.rowsRead === undefined;
+
       this.metrics.recordOperation({
         operation: 'sync',
         outcome: 'success',
         durationMs: Date.now() - start,
-        rowsRead: result.inboundMessages.length,
+        rowsRead: syncRowsRead,
         rowsWritten: result.storedReceipts.length + result.acknowledgedReceipts.length,
       });
 
       await BudgetManager.getInstance().recordUsage(this.db, principal.projectId, {
         requests: 1,
-        rowsRead: result.inboundMessages.length,
+        rowsRead: syncRowsRead,
+        rowsReadEstimated: syncRowsReadEstimated,
         rowsWritten: result.storedReceipts.length + result.acknowledgedReceipts.length,
       });
 
@@ -784,10 +842,24 @@ export class SwitchboardService {
     hasMore?: boolean;
     nextSince?: number;
     nextCursor?: string;
+    /** Present only when the window is under pressure; a floor on client cadence. */
+    advice?: { recommendedNextPollMs: number };
   }> {
     requireOp(principal, 'getInbox');
     const limit = Math.min(options?.limit ?? MAX_BATCH_MESSAGES, MAX_BATCH_MESSAGES);
     const offset = options?.offset ?? 0;
+
+    // A supplied cursor this server did not issue must not decode to sequence 0:
+    // that silently re-reads the whole mailbox, the exact cost this path removes.
+    // An explicit integer watermark is trusted as given.
+    if (options?.sinceSequence === undefined && options?.sinceCursor !== undefined) {
+      if (this.decodeCursorStrict(options.sinceCursor) === null) {
+        throw new SwitchboardError(
+          'INVALID_INPUT',
+          'since_cursor is not a cursor this server issued; pass since_sequence, a cursor returned by sync/get_inbox, or neither for the legacy limit/offset read'
+        );
+      }
+    }
 
     // SWB-ECON-SERVER-001: bounded incremental pull for routine polling.
     //
@@ -829,12 +901,22 @@ export class SwitchboardService {
         ? Number(bounded[bounded.length - 1].sequence)
         : watermark;
 
+      // Charge the routine read at its real cost: one row update, and the
+      // number charged comes from the store rather than the page size.
+      const advice = await chargeInboxRead(
+        this.db,
+        principal,
+        deliveries.length + (hasMore ? 1 : 0),
+        true
+      );
+
       return {
         deliveries,
         total: null,
         hasMore,
         nextSince,
         nextCursor: this.encodeCursor(nextSince),
+        ...(advice ? { advice } : {}),
       };
     }
 
@@ -860,11 +942,17 @@ export class SwitchboardService {
 
     const deliveries: MessageEnvelope[] = rows.map(toEnvelope);
 
+    // The legacy explicit read still pays for the COUNT it asked for, so charge
+    // the counted rows rather than the page. This is the operator/back-compat
+    // path; the routine path is the watermark branch above.
+    await chargeInboxRead(this.db, principal, Math.max(totalRow?.cnt ?? 0, rows.length));
+
     return {
       deliveries,
       total: totalRow?.cnt ?? 0,
     };
   }
+
 
   /**
    * Explicit acknowledgement of deliveries (repeat-safe)
