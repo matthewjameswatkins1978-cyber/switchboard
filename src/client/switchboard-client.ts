@@ -631,11 +631,15 @@ export class SwitchboardClient {
   /**
    * SWB-CLOCK-IN-001: announce availability. Enrolled is NOT ready — this
    * is what turns an enrolled identity into a receiving, assignable one.
+   * ALPHA-003: the receive declaration travels on the clock-in body — a
+   * client that has NOT established a receive route passes
+   * { receiving: false }; omitting it declares a receive route.
    */
-  async clockInDirect(): Promise<ClockInResult> {
+  async clockInDirect(options?: { receiving?: boolean }): Promise<ClockInResult> {
+    const body = options?.receiving === undefined ? {} : { receiving: options.receiving };
     const res = await this.fetchWithAuth(`${this.baseUrl}/api/v1/clock-in`, {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify(body),
     });
     return (await res.json()) as ClockInResult;
   }

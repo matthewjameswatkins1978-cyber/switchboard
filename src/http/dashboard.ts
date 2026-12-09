@@ -24,13 +24,24 @@ export function renderDashboardHtml(board: BoardSummary, metricsSnapshot: any): 
           : '<span class="badge badge-gray">offline</span>';
 
       const lastSeenSec = Math.max(0, Math.floor((board.serverTime - ep.lastHeartbeatAt) / 1000));
+      // ALPHA-003: the operator view surfaces the full assignability contract
+      // (role, receiving declaration, computed assignability) — a visible
+      // 'available' state alone is not readiness.
+      const readinessBadge = ep.assignable
+        ? '<span class="badge badge-green">assignable</span>'
+        : '<span class="badge badge-gray">not assignable</span>';
+      const receivingText =
+        ep.receiving === undefined ? '—' : ep.receiving ? 'receiving' : 'not receiving';
       return `
         <tr>
           <td><strong>${escapeHtml(ep.endpointId)}</strong></td>
           <td>${stateBadge}</td>
+          <td>${escapeHtml(ep.role ?? '—')}</td>
+          <td>${receivingText}</td>
+          <td>${readinessBadge}</td>
           <td>${escapeHtml(ep.description ?? '—')}</td>
           <td>rev ${ep.revision}</td>
-          <td>${lastSeenSec}s ago</td>
+          <td>${lastSeenSec}s ago${ep.isStale ? ' <span class="badge badge-orange">stale</span>' : ''}</td>
         </tr>
       `;
     })
@@ -237,6 +248,9 @@ export function renderDashboardHtml(board: BoardSummary, metricsSnapshot: any): 
       <tr>
         <th>Endpoint</th>
         <th>State</th>
+        <th>Role</th>
+        <th>Receiving</th>
+        <th>Readiness</th>
         <th>Description</th>
         <th>Revision</th>
         <th>Last Heartbeat</th>

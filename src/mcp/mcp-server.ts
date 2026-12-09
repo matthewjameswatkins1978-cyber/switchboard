@@ -240,9 +240,16 @@ export function createSwitchboardMcpServer(
   // unacked-delivery count so the agent can drain before going quiet.
   server.tool(
     'clock_in',
-    {},
-    async () => {
-      const result = await service.clockIn(principal);
+    {
+      receiving: z
+        .boolean()
+        .optional()
+        .describe(
+          'Declare whether this identity has an established receive route (default true). A client that has NOT established a receive route must pass false; the server independently requires a live read-scoped credential for assignability.'
+        ),
+    },
+    async (params) => {
+      const result = await service.clockIn(principal, { receiving: params.receiving });
       return {
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
       };

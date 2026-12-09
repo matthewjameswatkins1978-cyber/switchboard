@@ -308,12 +308,14 @@ export class SwitchboardPlug {
    * SWB-CLOCK-IN-001: announce availability. Enrolled is NOT ready — an
    * identity is receiving-and-assignable only after clocking in (or the
    * piggybacked statusUpdate the runtime already sends on sync).
+   * ALPHA-003: the receive declaration is part of the clock-in contract —
+   * pass { receiving: false } when no receive route is established.
    */
-  async clockIn(): Promise<ClockInResult> {
+  async clockIn(options?: { receiving?: boolean }): Promise<ClockInResult> {
     if (!this.config.hasToken) {
       throw new Error('Authentication token not configured. Set SWITCHBOARD_TOKEN.');
     }
-    return await this.client.clockInDirect();
+    return await this.client.clockInDirect(options);
   }
 
   /**

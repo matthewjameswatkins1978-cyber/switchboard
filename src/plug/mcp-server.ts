@@ -247,11 +247,18 @@ export function createPlugMcpServer(plug: SwitchboardPlug): McpServer {
   // the unacked-delivery count is reported so the agent can drain first.
   server.tool(
     'sb_clock_in',
-    'Announce this endpoint as available: enrolled is NOT ready; clocking in makes it receiving and assignable',
-    {},
-    async () => {
+    'Announce this endpoint as available: enrolled is NOT ready; clocking in makes it receiving and assignable. Pass receiving:false when no receive route is established.',
+    {
+      receiving: z
+        .boolean()
+        .optional()
+        .describe(
+          'Declare whether this endpoint has an established receive route (default true). Required false for dispatch-incapable clients.'
+        ),
+    },
+    async (params) => {
       try {
-        const result = await plug.clockIn();
+        const result = await plug.clockIn({ receiving: params.receiving });
         return {
           content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
         };

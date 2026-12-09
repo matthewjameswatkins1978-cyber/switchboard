@@ -426,6 +426,61 @@ describe('Universal enrolment + clock-in/out (SWB-CLOCK-IN-001)', () => {
       expect(backIn.body.state).toBe('available');
     });
 
+    // ALPHA-003: the whole native loop combined — clock-in, real work,
+    // reconnecting clock-in, sync piggybacked presence, clock-out and
+    // return — proving work state survives every transition end-to-end and
+    // the board reflects the truth at each stage.
+    it('active work survives clock-in reconnect, sync presence, clock-out and return', async () => {
+      const loginToken = 'combined-token-0123456789';
+      await joinAs('combined-agent-1', loginToken);
+
+      const admin = (await authService.authenticate(adminToken)) as any;
+      const boardEp = async () => {
+        const board = await service.getBoard(admin);
+        return board.endpoints.find((e) => e.endpointId === 'combined-agent-1');
+      };
+
+      // 1. Fresh clock-in from offline.
+      const cin1 = await request('POST', '/api/v1/clock-in', loginToken, {});
+      expect(cin1.status).toBe(200);
+      expect(cin1.body).toMatchObject({ state: 'available', receiving: true, assignable: true });
+
+      // 2. Pick up real work: presence goes busy.
+      const busy = await request('PUT', '/api/v1/status', loginToken, {
+        state: 'busy',
+        description: 'Executing assigned job',
+      });
+      expect(busy.status).toBe(200);
+      expect((await boardEp())?.assignable).toBe(false);
+
+      // 3. Reconnecting clock-in (restart mid-job) preserves the work.
+      const cin2 = await request('POST', '/api/v1/clock-in', loginToken, {});
+      expect(cin2.status).toBe(200);
+      expect(cin2.body).toMatchObject({ state: 'busy', assignable: false });
+      expect((await boardEp())?.state).toBe('busy');
+
+      // 4. Sync piggybacked presence refresh keeps the work and freshness.
+      const sync = await request('POST', '/api/v1/sync', loginToken, {
+        statusUpdate: { state: 'busy', description: 'Executing assigned job' },
+      });
+      expect(sync.status).toBe(200);
+      const afterSync = await boardEp();
+      expect(afterSync?.state).toBe('busy');
+      expect(afterSync?.receiving).toBe(true);
+
+      // 5. Clock-out withdraws availability only.
+      const out = await request('POST', '/api/v1/clock-out', loginToken, { note: 'pausing' });
+      expect(out.status).toBe(200);
+      expect(out.body).toMatchObject({ state: 'offline', unackedDeliveries: 0 });
+
+      // 6. Return: fresh clock-in is available and assignable again.
+      const cin3 = await request('POST', '/api/v1/clock-in', loginToken, {});
+      expect(cin3.status).toBe(200);
+      expect(cin3.body).toMatchObject({ state: 'available', receiving: true, assignable: true });
+      const finalEp = await boardEp();
+      expect(finalEp).toMatchObject({ state: 'available', receiving: true, assignable: true });
+    });
+
     it('suspended identities cannot clock in; lifecycle guard holds', async () => {
       const loginToken = 'suspended-token-012345678';
       await joinAs('suspended-agent-1', loginToken);
