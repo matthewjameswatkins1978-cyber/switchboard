@@ -12,6 +12,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { migrationFiles } from '../support/migrations.js';
 import { sha256 } from '../../src/auth/auth-service.js';
 import { unstable_dev, type Unstable_DevWorker } from 'wrangler';
 
@@ -100,8 +101,14 @@ suite('real Worker (workerd) + real D1 runtime lifecycle verification', () => {
   it(
     'records that the Worker path does not self-migrate endpoint_status, then proves suspend requires 0005',
     async () => {
-      // 0001 only: the pre-lifecycle schema, exactly as a deployed board has it.
-      wrangler(['d1', 'execute', 'switchboard-db', '--local', '--file=src/db/migrations/0001_initial_schema.sql', '--yes']);
+      // Isolate the missing 0005 migration: all other current migrations are
+      // present so auth cannot mask the old endpoint_status CHECK constraint.
+      const files = migrationFiles();
+      const suspended = files.find(file => /0005_suspended_state\.sql$/.test(file));
+      if (!suspended) throw new Error('Suspension migration missing');
+      for (const file of files.filter(file => file !== suspended)) {
+        wrangler(['d1', 'execute', 'switchboard-db', '--local', '--file=' + file, '--yes']);
+      }
       const beforeDdl = endpointStatusDdl();
       expect(beforeDdl).toContain('endpoint_status');
       expect(beforeDdl.includes("'suspended'")).toBe(false);
@@ -128,16 +135,13 @@ suite('real Worker (workerd) + real D1 runtime lifecycle verification', () => {
         // Without 0005 the state write violates the old CHECK constraint, so suspension
         // cannot succeed on a real D1 that has not been migrated.
         expect(suspend.status).toBe(500);
-        expect(suspendBody.toLowerCase()).not.toContain('forbidden');
+        expect(suspendBody).toMatch(/CHECK constraint failed/i);
       } finally {
         await worker.stop();
       }
 
-      // Apply the operator migrations, then re-verify. 0005 widens endpoint_status
-      // for suspension; 0006 (ACCESS-001-SWB) is also required on every request
-      // because authenticate() consults canonical access state.
-      wrangler(['d1', 'execute', 'switchboard-db', '--local', '--file=src/db/migrations/0005_suspended_state.sql', '--yes']);
-      wrangler(['d1', 'execute', 'switchboard-db', '--local', '--file=src/db/migrations/0006_access_grants.sql', '--yes']);
+      // Apply only the withheld migration; everything else is current.
+      wrangler(['d1', 'execute', 'switchboard-db', '--local', '--file=' + suspended, '--yes']);
       const afterDdl = endpointStatusDdl();
       expect(afterDdl.includes("'suspended'")).toBe(true);
 
