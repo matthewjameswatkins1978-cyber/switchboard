@@ -18,7 +18,8 @@ import { startServer } from '../../src/server/node-server.js';
 import { BudgetManager } from '../../src/operations/budget.js';
 
 const CLIENT_MODULE = pathToFileURL(
-  'D:/Projects/pi-bits-final/switchboard-pi/src/client.mjs'
+  process.env.SWB_CLIENT_MODULE ??
+    'D:/Projects/pi-bits-final/switchboard-pi/src/client.mjs'
 ).href;
 
 const PROJECT = 'proj-pair';
