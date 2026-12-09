@@ -9,6 +9,7 @@ const NON_OP_METHODS = new Set([
   'database',
   'encodeCursor',
   'decodeCursor',
+  'decodeCursorStrict', // strict decode of caller-supplied cursor input
   'processSingleMessage', // private implementation detail
 ]);
 

@@ -184,9 +184,41 @@ export class D1Adapter implements DatabaseSession {
     this.d1 = d1;
   }
 
+  private metrics: { rowsRead: number; rowsWritten: number; reported: boolean } = {
+    rowsRead: 0,
+    rowsWritten: 0,
+    reported: false,
+  };
+
+  /**
+   * SWB-ECON-GOV-001: D1 reports the real cost of each statement in `meta`.
+   * Accumulating it lets one request charge actual rows read instead of
+   * pretending the page size was the cost.
+   */
+  private captureMeta(meta: unknown): void {
+    const m = meta as { rows_read?: number; rows_written?: number } | undefined;
+    if (m?.rows_read !== undefined) {
+      this.metrics.rowsRead += Number(m.rows_read) || 0;
+      this.metrics.reported = true;
+    }
+    if (m?.rows_written !== undefined) {
+      this.metrics.rowsWritten += Number(m.rows_written) || 0;
+      this.metrics.reported = true;
+    }
+  }
+
+  takeQueryMetrics(): { rowsRead?: number; rowsWritten?: number } {
+    const taken = this.metrics.reported
+      ? { rowsRead: this.metrics.rowsRead, rowsWritten: this.metrics.rowsWritten }
+      : {};
+    this.metrics = { rowsRead: 0, rowsWritten: 0, reported: false };
+    return taken;
+  }
+
   async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
     const stmt = this.d1.prepare(sql).bind(...sanitizeParams(params));
     const res = await stmt.all<T>();
+    this.captureMeta(res.meta);
     return res.results ?? [];
   }
 
@@ -199,6 +231,7 @@ export class D1Adapter implements DatabaseSession {
   async execute(sql: string, params: unknown[] = []): Promise<ExecResult> {
     const stmt = this.d1.prepare(sql).bind(...sanitizeParams(params));
     const res = await stmt.run();
+    this.captureMeta(res.meta);
     return {
       changes: res.meta?.changes ?? 0,
       lastInsertRowid: res.meta?.last_row_id,

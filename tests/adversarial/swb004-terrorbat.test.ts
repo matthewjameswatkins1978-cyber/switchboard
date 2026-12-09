@@ -139,7 +139,10 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
       expect((await svc.getStatus(alicePrincipal, alicePrincipal.endpointId)).lastHeartbeatAt).toBeGreaterThan(old);
       const budget = BudgetManager.getInstance();
       expect((await budget.getReport(database, projectId)).requestCount).toBe(3);
-      await database.execute('UPDATE usage_accounting SET cycle_start_at = ? WHERE project_id = ?', [Date.now() - 31 * 86400000, projectId]);
+      // SWB-ECON-GOV-001: the accounting window is a UTC day now, so roll the day
+      // anchor. Same intent as before (expired window resets the flows), repaired
+      // to the mechanism the manager actually uses.
+      await database.execute('UPDATE usage_accounting SET day_start_at = ? WHERE project_id = ?', [Date.now() - 86400000 - 1, projectId]);
       await budget.recordUsage(database, projectId, { requests: 2, rowsWritten: 3 });
       await budget.recordUsage(database, projectId, { requests: 1, rowsWritten: 4 });
       expect(await budget.getReport(database, projectId)).toMatchObject({ requestCount: 3, rowsWritten: 7 });
