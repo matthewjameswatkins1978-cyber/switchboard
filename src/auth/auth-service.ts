@@ -1,5 +1,5 @@
 import type { DatabaseSession } from '../db/database.js';
-import type { AuthPrincipal, EndpointRole } from '../core/types.js';
+import type { AuthPrincipal, EndpointRole, EndpointState } from '../core/types.js';
 import { SwitchboardError } from '../core/errors.js';
 import { hasScope } from '../core/authorize.js';
 
@@ -8,6 +8,20 @@ export async function sha256(text: string): Promise<string> {
   const hashBuffer = await crypto.subtle.digest('SHA-256', msgUint8);
   const hashArray = Array.from(new Uint8Array(hashBuffer));
   return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+
+/**
+ * SWB-CLOCK-IN-001: cryptographically random, URL-safe secret for the
+ * enrolment-request token. Stored only as a SHA-256 hash; the plaintext
+ * exists only in the single response that hands it to its legitimate holder.
+ */
+export function randomSecret(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 function isConstraintError(err: unknown): boolean {
@@ -333,12 +347,15 @@ export class AuthService {
     // permits the call is re-resolved from durable state inside the
     // enrolment transaction below — never from the request body.
     const projectId = actor.projectId;
-    // Pi endpoint namespace (SWB-ENROL-001): the enroller may only mint
-    // identities under the reserved 'pi-' prefix in its own project.
-    if (!/^pi-[a-zA-Z0-9_\-.:]+$/.test(endpointId)) {
+    // SWB-CLOCK-IN-001: universal joining. Any compatible client may enrol
+    // under a safe, lowercase-start id in the enroller's own project. The
+    // old pi-only namespace was the gap; authority is unchanged — the
+    // enroller still never touches existing identities, mints agent role
+    // with fixed [read, write] and no expiry, and cannot cross projects.
+    if (!/^[a-z0-9][a-z0-9_\-.:]{1,63}$/.test(endpointId)) {
       throw new SwitchboardError(
         'INVALID_INPUT',
-        `Endpoint id '${endpointId}' is outside the 'pi-' enrolment namespace`
+        `Endpoint id '${endpointId}' must match ^[a-z0-9][a-z0-9_\\-.:]{1,63}$`
       );
     }
     const tokenHash = await sha256(rawToken);
@@ -433,10 +450,13 @@ export class AuthService {
            VALUES (?, ?, ?, 'agent', ?)`,
           [endpointId, projectId, name, now]
         );
+        // SWB-CLOCK-IN-001: enrolled is NOT ready. The new identity starts
+        // offline and must clock in (or piggyback its own statusUpdate) to
+        // announce real availability; until then it never appears assignable.
         await tx.execute(
           `INSERT INTO endpoint_status
            (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
-           VALUES (?, ?, 'available', 'Enrolled by machine enroller', 1, ?, ?, ?)`,
+           VALUES (?, ?, 'offline', 'Enrolled; awaiting clock-in', 1, ?, ?, ?)`,
           [endpointId, projectId, now, now, endpointId]
         );
         await tx.execute(
@@ -793,6 +813,379 @@ export class AuthService {
     );
   }
 
+  // ── SWB-CLOCK-IN-001: universal self-enrolment ──────────────────────────
+  //
+  // An agent with no credential anywhere requests a slot by name; the project
+  // owner approves or denies; the agent then redeems its approved request
+  // together with its own client-generated login token. Design invariants:
+  //   * The request token is the single secret the agent holds, and it IS the
+  //     single-use redeem proof (no second capability exists to mint, relay
+  //     or drop). It is stored only as a hash; the plaintext exists only in
+  //     the single response that hands it to its legitimate holder.
+  //   * A pending request carries zero access: nothing here reads or writes
+  //     messages, and the agent has no credential to authenticate with.
+  //   * The request is consumable exactly once (single-use is a consumption
+  //     rule, never an arbitrary expiry); approval and redemption themselves
+  //     never expire.
+  //   * The owner approves BY NAME and never sees or handles any secret.
+  //   * Redemption performs the same insert path as enrollEndpoint (agent
+  //     role, fixed [read, write], no expiry, offline until clock-in), so the
+  //     request flow can never mint wider authority than the enroller path.
+  //   * Bounded: pending requests per project are capped so an unauthenticated
+  //     route cannot accumulate unbounded state.
+
+  static readonly MAX_PENDING_ENROLMENT_REQUESTS_PER_PROJECT = 100;
+
+  async createEnrolmentRequest(
+    input: { projectId: string; endpointId: string; name: string; reason?: string }
+  ): Promise<{ requestId: number; requestToken: string }> {
+    if (!/^[a-z0-9][a-z0-9_\-.:]{1,63}$/.test(input.endpointId)) {
+      throw new SwitchboardError(
+        'INVALID_INPUT',
+        `Endpoint id '${input.endpointId}' must match ^[a-z0-9][a-z0-9_\\-.:]{1,63}$`
+      );
+    }
+    const project = await this.db.queryFirst<{ id: string }>(
+      `SELECT id FROM projects WHERE id = ?`,
+      [input.projectId]
+    );
+    if (!project) {
+      throw new SwitchboardError('NOT_FOUND', `Project '${input.projectId}' does not exist`);
+    }
+    const pending = await this.db.queryFirst<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM enrolment_requests WHERE project_id = ? AND status = 'pending'`,
+      [input.projectId]
+    );
+    if ((pending?.n ?? 0) >= AuthService.MAX_PENDING_ENROLMENT_REQUESTS_PER_PROJECT) {
+      throw new SwitchboardError(
+        'THROTTLED',
+        'Too many pending enrolment requests for this project; wait for the owner to decide existing ones'
+      );
+    }
+    // ALPHA-002 (response-loss resilience): a requester that lost its request
+    // token, or a client that abandoned a pending request, must never be
+    // permanently stranded behind its own stale pending row. Re-requesting
+    // by the same project+endpoint supersedes the abandoned pending request
+    // (it carries no access and its token is only a hash); decided requests
+    // stay final history. The partial unique index
+    // idx_enrolment_requests_pending makes this race-free under concurrency.
+    await this.db.execute(
+      `DELETE FROM enrolment_requests
+       WHERE project_id = ? AND endpoint_id = ? AND status = 'pending'`,
+      [input.projectId, input.endpointId]
+    );
+    const requestToken = randomSecret();
+    const requestTokenHash = await sha256(requestToken);
+    let result;
+    try {
+      result = await this.db.execute(
+        `INSERT INTO enrolment_requests
+         (project_id, endpoint_id, name, reason, status, request_token_hash, requested_at)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+        [input.projectId, input.endpointId, input.name, input.reason ?? null, requestTokenHash, Date.now()]
+      );
+    } catch (err) {
+      if (isConstraintError(err)) {
+        throw new SwitchboardError(
+          'CONFLICT',
+          `A concurrent enrolment request for '${input.endpointId}' was just created; retry shortly`
+        );
+      }
+      throw err;
+    }
+    return { requestId: Number(result.lastInsertRowid ?? 0), requestToken };
+  }
+
+  async pollEnrolmentRequest(
+    requestToken: string
+  ): Promise<{
+    requestId: number;
+    projectId: string;
+    endpointId: string;
+    status: string;
+    decidedAt: number | null;
+    redeemedAt: number | null;
+  }> {
+    const tokenHash = await sha256(requestToken);
+    const row = await this.db.queryFirst<{
+      id: number;
+      project_id: string;
+      endpoint_id: string;
+      status: string;
+      decided_at: number | null;
+      redeemed_at: number | null;
+    }>(
+      `SELECT id, project_id, endpoint_id, status, decided_at, redeemed_at
+       FROM enrolment_requests WHERE request_token_hash = ?`,
+      [tokenHash]
+    );
+    if (!row) {
+      throw new SwitchboardError('NOT_FOUND', 'Unknown enrolment request token');
+    }
+    return {
+      requestId: row.id,
+      projectId: row.project_id,
+      endpointId: row.endpoint_id,
+      status: row.status,
+      decidedAt: row.decided_at,
+      redeemedAt: row.redeemed_at,
+    };
+  }
+
+  /**
+   * OWNER action on an enrolment request. Approval marks the named request
+   * redeemable by its holder; the owner never sees or handles any secret.
+   * Denial is final and records who decided. Neither decision expires.
+   */
+  async decideEnrolmentRequest(
+    actor: AuthPrincipal,
+    requestId: number,
+    decision: 'approve' | 'deny'
+  ): Promise<{ id: number; status: string }> {
+    if (actor.role !== 'admin' || !actor.scopes.includes('admin')) {
+      throw new SwitchboardError('FORBIDDEN', 'Enrolment request decisions require an admin credential');
+    }
+    const row = await this.db.queryFirst<{ id: number; project_id: string; status: string }>(
+      `SELECT id, project_id, status FROM enrolment_requests WHERE id = ?`,
+      [requestId]
+    );
+    if (!row) {
+      throw new SwitchboardError('NOT_FOUND', `Enrolment request ${requestId} not found`);
+    }
+    if (row.project_id !== actor.projectId) {
+      throw new SwitchboardError('FORBIDDEN', 'Enrolment request belongs to another project');
+    }
+    if (row.status !== 'pending') {
+      throw new SwitchboardError(
+        'CONFLICT',
+        `Enrolment request ${requestId} is already '${row.status}'; decisions are final`
+      );
+    }
+    if (decision === 'deny') {
+      await this.db.execute(
+        `UPDATE enrolment_requests SET status = 'denied', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'`,
+        [Date.now(), actor.endpointId, requestId]
+      );
+      return { id: requestId, status: 'denied' };
+    }
+    await this.db.execute(
+      `UPDATE enrolment_requests SET status = 'approved', decided_at = ?, decided_by = ?
+       WHERE id = ? AND status = 'pending'`,
+      [Date.now(), actor.endpointId, requestId]
+    );
+    return { id: requestId, status: 'approved' };
+  }
+
+  async listEnrolmentRequests(
+    projectId: string
+  ): Promise<
+    Array<{
+      id: number;
+      endpointId: string;
+      name: string;
+      reason: string | null;
+      status: string;
+      requestedAt: number;
+      decidedAt: number | null;
+      decidedBy: string | null;
+      redeemedAt: number | null;
+    }>
+  > {
+    const rows = await this.db.query<{
+      id: number;
+      endpoint_id: string;
+      name: string;
+      reason: string | null;
+      status: string;
+      requested_at: number;
+      decided_at: number | null;
+      decided_by: string | null;
+      redeemed_at: number | null;
+    }>(
+      `SELECT id, endpoint_id, name, reason, status, requested_at, decided_at, decided_by, redeemed_at
+       FROM enrolment_requests WHERE project_id = ? ORDER BY id DESC LIMIT 200`,
+      [projectId]
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      endpointId: r.endpoint_id,
+      name: r.name,
+      reason: r.reason,
+      status: r.status,
+      requestedAt: r.requested_at,
+      decidedAt: r.decided_at,
+      decidedBy: r.decided_by,
+      redeemedAt: r.redeemed_at,
+    }));
+  }
+
+  /**
+   * Agent-side completion: the approved request token + the agent's own
+   * client-generated token. One atomic batch: identity creation and the
+   * single-use consumption of the request happen together, so a failed
+   * insert consumes nothing and a lost race writes nothing. Enrolment via
+   * this path is identical to the enroller path except there is no enroller
+   * principal: authority IS the owner's approval.
+   */
+  async redeemEnrolmentRequest(
+    input: { requestToken: string; token: string; name?: string }
+  ): Promise<{ endpointId: string; projectId: string; status: 'enrolled'; state: EndpointState; clockInRequired: true }> {
+    const requestTokenHash = await sha256(input.requestToken);
+    const row = await this.db.queryFirst<{
+      id: number;
+      project_id: string;
+      endpoint_id: string;
+      name: string;
+      status: string;
+      redeemed_at: number | null;
+    }>(
+      `SELECT id, project_id, endpoint_id, name, status, redeemed_at
+       FROM enrolment_requests WHERE request_token_hash = ?`,
+      [requestTokenHash]
+    );
+    if (!row) {
+      throw new SwitchboardError('NOT_FOUND', 'Unknown enrolment request token');
+    }
+    if (row.status !== 'approved' || row.redeemed_at !== null) {
+      // ALPHA-002 (response-loss resilience): if THIS request was already
+      // redeemed and the presenting client token IS the durable credential
+      // it produced, the agent merely lost the first response — replay the
+      // success (with the identity's current state) instead of stranding a
+      // legitimate agent behind its own completed enrolment. Anything else
+      // fails closed with the same indistinguishable refusal as before.
+      if (row.status === 'approved' && row.redeemed_at !== null) {
+        const replayTokenHash = await sha256(input.token);
+        const replayCred = await this.db.queryFirst<{ endpoint_id: string; revoked: number }>(
+          `SELECT endpoint_id, revoked FROM credentials WHERE token_hash = ?`,
+          [replayTokenHash]
+        );
+        if (replayCred && replayCred.endpoint_id === row.endpoint_id && replayCred.revoked === 0) {
+          const stateRow = await this.db.queryFirst<{ state: string }>(
+            `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+            [row.endpoint_id, row.project_id]
+          );
+          return {
+            endpointId: row.endpoint_id,
+            projectId: row.project_id,
+            status: 'enrolled',
+            state: (stateRow?.state ?? 'offline') as EndpointState,
+            clockInRequired: true,
+          };
+        }
+      }
+      // Indistinguishable refusal: a denied request and a consumed one fail
+      // closed with the same typed error.
+      throw new SwitchboardError(
+        'FORBIDDEN',
+        'Enrolment request is not redeemable: not approved or already redeemed'
+      );
+    }
+    const endpointId = row.endpoint_id;
+    const projectId = row.project_id;
+    const now = Date.now();
+    const name = input.name ?? row.name;
+    const tokenHash = await sha256(input.token);
+    const scopes = ['read', 'write'];
+
+    // One atomic batch: identity creation and the single-use consumption of
+    // the request happen together, so a failed insert consumes nothing and a
+    // concurrent double-redeem loses on the endpoint/token uniqueness and
+    // writes nothing (the D1 staged read cannot see the winner's commit, so
+    // the loser's insert hits the constraint and the whole batch fails).
+    let status: 'enrolled';
+    try {
+      status = await this.db.transaction(async (tx) => {
+        const decided = await tx.queryFirst<{ status: string; redeemed_at: number | null }>(
+          `SELECT status, redeemed_at FROM enrolment_requests WHERE id = ?`,
+          [row.id]
+        );
+        if (decided?.status !== 'approved' || decided.redeemed_at !== null) {
+          throw new SwitchboardError(
+            'CONFLICT',
+            'Enrolment request is no longer redeemable: already redeemed or re-decided'
+          );
+        }
+        const endpoint = await tx.queryFirst<{ project_id: string }>(
+          `SELECT project_id FROM endpoints WHERE id = ?`,
+          [endpointId]
+        );
+        if (endpoint) {
+          throw new SwitchboardError(
+            'CONFLICT',
+            `Endpoint '${endpointId}' already exists in project '${endpoint.project_id}'; enrolment never overwrites existing identities`
+          );
+        }
+        const cred = await tx.queryFirst<{ endpoint_id: string }>(
+          `SELECT endpoint_id FROM credentials WHERE token_hash = ?`,
+          [tokenHash]
+        );
+        if (cred) {
+          throw new SwitchboardError(
+            'CONFLICT',
+            `Login token is already bound to endpoint '${cred.endpoint_id}'; generate a fresh token`
+          );
+        }
+        await tx.execute(
+          `INSERT INTO endpoints (id, project_id, name, role, created_at)
+           VALUES (?, ?, ?, 'agent', ?)`,
+          [endpointId, projectId, name, now]
+        );
+        // Enrolled is NOT ready (SWB-CLOCK-IN-001): starts offline.
+        await tx.execute(
+          `INSERT INTO endpoint_status
+           (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
+           VALUES (?, ?, 'offline', 'Enrolled; awaiting clock-in', 1, ?, ?, ?)`,
+          [endpointId, projectId, now, now, endpointId]
+        );
+        await tx.execute(
+          `INSERT INTO credentials (token_hash, endpoint_id, project_id, scopes, expires_at, revoked, created_at)
+           VALUES (?, ?, ?, ?, NULL, 0, ?)`,
+          [tokenHash, endpointId, projectId, JSON.stringify(scopes), now]
+        );
+        await tx.execute(
+          `INSERT INTO access_grants (project_id, endpoint_id, scope, permissions, revision, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, 1, ?, 'enrolment-request')`,
+          [projectId, endpointId, projectId, JSON.stringify(scopes), now]
+        );
+        await tx.execute(
+          `UPDATE enrolment_requests SET redeemed_at = ?
+           WHERE id = ? AND redeemed_at IS NULL AND status = 'approved'`,
+          [now, row.id]
+        );
+        return 'enrolled' as const;
+      });
+    } catch (err) {
+      // Lost a race between our staged read and the commit: classify against
+      // the committed state exactly like enrollEndpoint does. Only a genuine
+      // replay of THIS identity+token is a success; everything else stays a
+      // typed conflict and nothing was written.
+      if (!isConstraintError(err)) throw err;
+      const endpoint = await this.db.queryFirst<{ project_id: string }>(
+        `SELECT project_id FROM endpoints WHERE id = ?`,
+        [endpointId]
+      );
+      const cred = await this.db.queryFirst<{ endpoint_id: string; revoked: number }>(
+        `SELECT endpoint_id, revoked FROM credentials WHERE token_hash = ?`,
+        [tokenHash]
+      );
+      const request = await this.db.queryFirst<{ redeemed_at: number | null }>(
+        `SELECT redeemed_at FROM enrolment_requests WHERE id = ?`,
+        [row.id]
+      );
+      if (
+        endpoint?.project_id === projectId &&
+        cred?.endpoint_id === endpointId &&
+        cred.revoked === 0 &&
+        request?.redeemed_at != null
+      ) {
+        status = 'enrolled';
+      } else {
+        throw err;
+      }
+    }
+
+    return { endpointId, projectId, status, state: 'offline' as EndpointState, clockInRequired: true };
+  }
   /**
    * SWB-ENROL-002: OWNER action recording the separate enrolment election.
    * Reuses the existing owner-consent storage (access_bindings) and the same

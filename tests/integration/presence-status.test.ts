@@ -119,8 +119,9 @@ describe('Presence, Scoped Status, and Optimistic Concurrency', () => {
   it('marks endpoint as stale after missed heartbeats', async () => {
     const principalA = await authService.authenticate(`Bearer ${tokenA}`);
 
-    // Simulate old heartbeat: 4 minutes ago (> 180s threshold)
-    const oldTime = Date.now() - 240000;
+    // Simulate old heartbeat: past the 900s stale threshold (ALPHA-002:
+    // was 4 minutes against the old 180s threshold).
+    const oldTime = Date.now() - 1_000_000;
     await db.execute(
       `UPDATE endpoint_status SET last_heartbeat_at = ? WHERE endpoint_id = ?`,
       [oldTime, 'worker-1']

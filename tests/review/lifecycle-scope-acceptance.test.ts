@@ -681,54 +681,47 @@ describe.each([
     ).toBe(200);
   });
 
-  it('AC-27: every declared operation is enforced, or exempted for a stated reason', async () => {
+  it('AC-27: every declared operation has a positive enforcement check or is provably unexposed', async () => {
     const { readFileSync } = await import('node:fs');
-    const sources = ['src/core/service.ts', 'src/http/app.ts', 'src/mcp/mcp-server.ts']
-      .map((p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8'))
-      .join('\n');
+    const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
+    const service = read('src/core/service.ts');
+    const http = read('src/http/app.ts');
+    const mcp = read('src/mcp/mcp-server.ts');
+    const sources = [service, http, mcp].join('\n');
 
-    // A declaration with no call site is decoration. These two are legitimately different:
-    // `sync` is composite (inbound read via hasScope, per-section write via hasScope) and
-    // `revokeToken` is unreachable — declared in an earlier draft, removed again at ed43714,
-    // and either way it must not reappear without enforcement (AC-14 fails if it becomes
-    // reachable through an HTTP route).
-    const EXEMPT: Record<string, string> = {
-      sync: 'composite: hasScope(read) for inbound, hasScope(write) per outbound section',
-      revokeToken: 'unreachable: no route, no MCP tool, no caller in src/',
-      // SWB-ENROL-002: enrolment is deliberately dual-authority — the issued
-      // 'enroll' scope (via hasScope inside the gate) OR an owner enrolment
-      // election resolved from durable state. It is enforced, just not by a
-      // bare requireOp call, so the assertion below pins the real call site.
-      enrollAgent:
-        'dual authority: AuthService.requireEnrolAuthority(principal) — enroll scope or owner election',
+    // Composite operations are not exemptions. Each needs a positive check
+    // of the actual gate in the relevant method/route.
+    const composite: Record<string, () => void> = {
+      sync: () => {
+        const body = service.slice(service.indexOf('  async sync('), service.indexOf('  async getInbox('));
+        expect(body).toContain('async sync(');
+        expect(body).toMatch(/hasScope\(principal, 'read'\)/);
+        for (const section of ['outgoingMessages', 'acknowledgements', 'statusUpdate']) {
+          const index = body.indexOf('if (validated.' + section);
+          expect(index, 'missing sync section: ' + section).toBeGreaterThanOrEqual(0);
+          expect(body.slice(index, index + 500), 'missing write gate: ' + section)
+            .toMatch(/!hasScope\(principal, 'write'\)/);
+        }
+      },
+      enrollAgent: () => {
+        const index = http.indexOf("app.post('/api/v1/enrol'");
+        expect(index).toBeGreaterThanOrEqual(0);
+        expect(http.slice(index, index + 1200)).toMatch(/auth\.requireEnrolAuthority\(principal\)/);
+      },
     };
+    for (const [op, prove] of Object.entries(composite)) {
+      expect(OP_SCOPES).toHaveProperty(op);
+      prove();
+    }
 
-    const unenforced = Object.keys(OP_SCOPES).filter((op) => {
-      if (EXEMPT[op]) return false;
+    // revokeToken is reserved and not exposed through the transports. If it
+    // becomes reachable, this fails rather than silently exempting it.
+    expect(http + mcp).not.toMatch(/\brevokeToken\b/);
+    const unenforced = Object.keys(OP_SCOPES).filter(op => {
+      if (op === 'revokeToken' || Object.hasOwn(composite, op)) return false;
       return !new RegExp(`requireOp\\(\\s*principal,\\s*'${op}'`).test(sources);
     });
     expect(unenforced, 'an operation declares a scope but nothing enforces it').toEqual([]);
-
-    // SWB-ENROL-002: because enrolment is exempt from the bare requireOp
-    // pattern, the dual-authority gate must remain a real, reachable call site
-    // in the enrolment route — an exemption must never become a hole.
-    const enrolRoute = sources.slice(sources.indexOf("app.post('/api/v1/enrol'"));
-    expect(
-      enrolRoute.slice(0, 1200),
-      'the enrolment route must authorize through the dual-authority gate'
-    ).toMatch(/auth\.requireEnrolAuthority\(principal\)/);
-
-    // The composite gate must stay declared; the reserved one may legitimately be absent.
-    expect(OP_SCOPES, "'sync' must stay declared").toHaveProperty('sync');
-
-    // If either exempted operation is declared, it must be because it is genuinely exempt.
-    for (const op of Object.keys(EXEMPT)) {
-      if (op in OP_SCOPES) {
-        expect(EXEMPT[op].length, `${op} is declared, so its exemption needs a reason`).toBeGreaterThan(
-          20
-        );
-      }
-    }
   });
 
   it('AC-26: registration requires the admin authority, not merely an admin role', async () => {

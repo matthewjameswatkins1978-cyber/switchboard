@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { applyCurrentD1Schema } from '../support/migrations.js';
 import { AuthService } from '../../src/auth/auth-service.js';
 import { D1Adapter } from '../../src/db/d1-adapter.js';
 
@@ -60,16 +61,7 @@ beforeAll(async () => {
     '--outdir', temporary], { stdio: 'pipe' });
   runtime = new Miniflare(runtimeOptions());
   const d1 = await runtime.getD1Database('DB');
-  const migration = readFileSync('src/db/migrations/0001_initial_schema.sql', 'utf8');
-  await d1.batch(migration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => d1.prepare(sql)));
-  // ACCESS-001-SWB: apply the access-grant migration so the OAuth path
-  // sees the same schema as production (canonical grant + binding tables).
-  const accessMigration = readFileSync('src/db/migrations/0006_access_grants.sql', 'utf8');
-  await d1.batch(accessMigration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => d1.prepare(sql)));
-  // SWB-ENROL-002: the separate owner enrolment election columns live on the
-  // same binding record, so the election migration follows the binding table.
-  const electionMigration = readFileSync('src/db/migrations/0007_enrolment_election.sql', 'utf8');
-  await d1.batch(electionMigration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => d1.prepare(sql)));
+  await applyCurrentD1Schema(d1);
   const db = new D1Adapter(d1);
   const auth = new AuthService(db);
   await auth.registerEndpoint('fictional-workshop', 'lucy-chat', 'Lucy');

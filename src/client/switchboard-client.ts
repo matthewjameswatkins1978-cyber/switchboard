@@ -14,6 +14,8 @@ import type {
   BoardSummary,
   Priority,
   RecipientType,
+  ClockInResult,
+  ClockOutResult,
 } from '../core/types.js';
 import { calculateExponentialBackoffWithJitter, DEFAULT_TIMINGS } from '../core/timings.js';
 
@@ -624,6 +626,34 @@ export class SwitchboardClient {
       body: JSON.stringify(status),
     });
     return (await res.json()) as EndpointStatusRecord;
+  }
+
+  /**
+   * SWB-CLOCK-IN-001: announce availability. Enrolled is NOT ready — this
+   * is what turns an enrolled identity into a receiving, assignable one.
+   * ALPHA-003: the receive declaration travels on the clock-in body — a
+   * client that has NOT established a receive route passes
+   * { receiving: false }; omitting it declares a receive route.
+   */
+  async clockInDirect(options?: { receiving?: boolean }): Promise<ClockInResult> {
+    const body = options?.receiving === undefined ? {} : { receiving: options.receiving };
+    const res = await this.fetchWithAuth(`${this.baseUrl}/api/v1/clock-in`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    return (await res.json()) as ClockInResult;
+  }
+
+  /**
+   * SWB-CLOCK-IN-001: withdraw availability only. Credentials, grants and
+   * mailbox contents are untouched; returns the unacked-delivery count.
+   */
+  async clockOutDirect(note?: string): Promise<ClockOutResult> {
+    const res = await this.fetchWithAuth(`${this.baseUrl}/api/v1/clock-out`, {
+      method: 'POST',
+      body: JSON.stringify(note ? { note } : {}),
+    });
+    return (await res.json()) as ClockOutResult;
   }
 
   /**

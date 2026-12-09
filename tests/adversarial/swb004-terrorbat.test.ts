@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { applyCurrentD1Schema } from '../support/migrations.js';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { SqliteAdapter } from '../../src/db/sqlite-adapter.js';
@@ -116,12 +117,7 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
     }));
     try {
       const binding = await runtime.getD1Database('DB');
-      const migration = await fs.readFile('src/db/migrations/0001_initial_schema.sql', 'utf8');
-      await binding.batch(migration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => binding.prepare(sql)));
-      // ACCESS-001-SWB: apply the access-grant migration so the worker
-      // sees the same schema as production (canonical grant + binding tables).
-      const accessMigration = await fs.readFile('src/db/migrations/0006_access_grants.sql', 'utf8');
-      await binding.batch(accessMigration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => binding.prepare(sql)));
+      await applyCurrentD1Schema(binding);
       const database = new D1Adapter(binding);
       const auth = new AuthService(database);
       await auth.createProject(projectId, 'Lean sync fixture');
@@ -139,7 +135,10 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
       expect((await svc.getStatus(alicePrincipal, alicePrincipal.endpointId)).lastHeartbeatAt).toBeGreaterThan(old);
       const budget = BudgetManager.getInstance();
       expect((await budget.getReport(database, projectId)).requestCount).toBe(3);
-      await database.execute('UPDATE usage_accounting SET cycle_start_at = ? WHERE project_id = ?', [Date.now() - 31 * 86400000, projectId]);
+      // SWB-ECON-GOV-001: the accounting window is a UTC day now, so roll the day
+      // anchor. Same intent as before (expired window resets the flows), repaired
+      // to the mechanism the manager actually uses.
+      await database.execute('UPDATE usage_accounting SET day_start_at = ? WHERE project_id = ?', [Date.now() - 86400000 - 1, projectId]);
       await budget.recordUsage(database, projectId, { requests: 2, rowsWritten: 3 });
       await budget.recordUsage(database, projectId, { requests: 1, rowsWritten: 4 });
       expect(await budget.getReport(database, projectId)).toMatchObject({ requestCount: 3, rowsWritten: 7 });
@@ -157,12 +156,7 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
     }));
     try {
       const binding = await runtime.getD1Database('DB');
-      const migration = await fs.readFile('src/db/migrations/0001_initial_schema.sql', 'utf8');
-      await binding.batch(migration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => binding.prepare(sql)));
-      // ACCESS-001-SWB: apply the access-grant migration so the worker
-      // sees the same schema as production (canonical grant + binding tables).
-      const accessMigration = await fs.readFile('src/db/migrations/0006_access_grants.sql', 'utf8');
-      await binding.batch(accessMigration.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => binding.prepare(sql)));
+      await applyCurrentD1Schema(binding);
       const database = new D1Adapter(binding);
       const auth = new AuthService(database);
       await auth.createProject(projectId, 'Housekeeping fixture');
@@ -668,18 +662,8 @@ describe('SWB-004 Operational Qualification & Terrorbats', () => {
 
   // 9. Real D1 Runtime Tests via Wrangler Local
   it('validates schema and qualifies multi-client messaging through wrangler local Worker and D1 runtime', async () => {
-    // 1. Ensure schema is self-contained and applied non-interactively
-    // SWB-004: sequential calls - newline-joined && breaks /bin/sh on Linux CI
-    execSync(
-      `npx wrangler d1 execute switchboard-db --local --file=src/db/migrations/0001_initial_schema.sql --yes`,
-      { encoding: 'utf8', stdio: 'pipe', timeout: 60000 }
-    );
-    // ACCESS-001-SWB: separate sequential call - Windows cmd cannot chain
-    // a newline-joined && reliably under execSync.
-    execSync(
-      `npx wrangler d1 execute switchboard-db --local --file=src/db/migrations/0006_access_grants.sql --yes`,
-      { encoding: 'utf8', stdio: 'pipe', timeout: 60000 }
-    );
+    // Apply the complete operator migration chain to this local D1.
+    execSync('npx wrangler d1 migrations apply switchboard-db --local', { encoding: 'utf8', stdio: 'pipe', timeout: 60000 });
 
     const cmd = `npx wrangler d1 execute switchboard-db --local --command="SELECT COUNT(*) as tbl_count FROM sqlite_master WHERE type='table' AND name IN ('messages', 'message_deliveries', 'endpoint_status', 'archived_messages', 'archived_deliveries', 'backups', 'usage_accounting', 'endpoint_sequences')" --yes`;
     const output = execSync(cmd, { encoding: 'utf8', timeout: 60000 });

@@ -8,6 +8,14 @@ export interface TimingConfig {
   quietCadenceMs: number;
   idleCadenceMs: number;
   heartbeatIntervalMs: number;
+  /**
+   * Presence older than this is treated as stale (non-assignable).
+   * ALPHA-002: raised from 180s to 900s so a healthy idle agent following
+   * the server's own backoff advice (idle cadence 180s, multiplied up to
+   * 540s by the budget governor) is never declared stale between its own
+   * recommended syncs, while a crashed agent still leaves the assignable
+   * pool within 15 minutes.
+   */
   stalePresenceThresholdMs: number;
   minRetryMs: number;
   maxRetryMs: number;
@@ -21,7 +29,10 @@ export const DEFAULT_TIMINGS: TimingConfig = {
   quietCadenceMs: 60000, // 60s
   idleCadenceMs: 180000, // 180s (120-300s)
   heartbeatIntervalMs: 60000, // 60s piggyback
-  stalePresenceThresholdMs: 180000, // 3 missed heartbeats = 3 * 60s = 180s
+  // ALPHA-002: 900s — beyond the worst-case advised sync gap (idle 180s x
+  // budget multiplier 3.0 = 540s) plus transport margins; 3 missed 60s
+  // heartbeats was too tight against the server's own backoff advice.
+  stalePresenceThresholdMs: 900_000,
   minRetryMs: 2000, // 2s
   maxRetryMs: 120000, // 120s
 };

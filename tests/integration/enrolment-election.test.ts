@@ -172,17 +172,31 @@ describe.each([
     const still = await auth.authenticate('pre-existing-token-0123456');
     expect(still.endpointId).toBe('pi-existing');
 
-    // Scopes are not caller-selectable and admin is never reachable: an
-    // admin-scope grant cannot be requested, and the admin identity cannot be
-    // minted through the pi- namespace.
+    // Scopes are not caller-selectable: an admin-scope grant cannot be
+    // requested. SWB-CLOCK-IN-001 generalised the namespace, so an id that
+    // merely LOOKS admin-ish may enrol — but the invariant that matters is
+    // stronger: enrolment mints ONLY role 'agent' with fixed [read, write].
+    // No body field can escalate it, and the real admin identity is
+    // untouched.
     const adminAttempt = await request('POST', '/api/v1/enrol', enrolleeToken, {
       id: 'admin-2',
       name: 'Not Allowed',
       token: 'admin-lookalike-token-0123456',
       scopes: ['admin'],
     });
-    expect(adminAttempt.status).toBe(400);
-    expect(await db.queryFirst<{ id: string }>(`SELECT id FROM endpoints WHERE id = 'admin-2'`)).toBeNull();
+    expect(adminAttempt.status).toBe(201);
+    const adminLookalike = await db.queryFirst<{ role: string }>(
+      `SELECT role FROM endpoints WHERE id = 'admin-2'`
+    );
+    expect(adminLookalike?.role).toBe('agent');
+    const lookalikeScopes = await db.queryFirst<{ scopes: string }>(
+      `SELECT scopes FROM credentials WHERE token_hash = (SELECT token_hash FROM credentials WHERE endpoint_id = 'admin-2')`
+    );
+    expect(JSON.parse(lookalikeScopes!.scopes)).toEqual(['read', 'write']);
+    const realAdmin = await db.queryFirst<{ role: string }>(
+      `SELECT role FROM endpoints WHERE id = 'admin'`
+    );
+    expect(realAdmin?.role).toBe('admin');
 
     // Authority never comes from the body: claiming a known elected identity
     // as a field changes nothing.

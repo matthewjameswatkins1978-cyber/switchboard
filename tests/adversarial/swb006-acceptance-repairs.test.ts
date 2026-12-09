@@ -5,7 +5,7 @@ import { initializeSchema } from '../../src/db/schema.js';
 import { AuthService } from '../../src/auth/auth-service.js';
 import { SwitchboardService } from '../../src/core/service.js';
 import { runHousekeeping } from '../../src/operations/housekeeping.js';
-import { BudgetManager, DEFAULT_BUDGET_LIMITS, CYCLE_DURATION_MS } from '../../src/operations/budget.js';
+import { BudgetManager, DEFAULT_BUDGET_LIMITS } from '../../src/operations/budget.js';
 import { FileBackupStorage } from '../../src/operations/backup-storage.js';
 import type { AuthPrincipal } from '../../src/core/types.js';
 import { SwitchboardError } from '../../src/core/errors.js';
@@ -472,9 +472,12 @@ describe('SWB-006 Final Acceptance Repairs Qualification', () => {
   // Finding 6: Correct budget limits and cycle rollover for hosting plan
   it('validates budget limits match hosting free tier and rolls over accounting cycle after 30 days', async () => {
     // Check default limits
-    expect(DEFAULT_BUDGET_LIMITS.maxRequests).toBe(3_000_000); // 100k/day * 30 days
-    expect(DEFAULT_BUDGET_LIMITS.maxRowsWritten).toBe(3_000_000); // 100k writes/day * 30 days
-    expect(DEFAULT_BUDGET_LIMITS.maxStorageBytes).toBe(500_000_000); // 500 MB safe allocation
+    // SWB-ECON-GOV-001: free-tier counters reset daily, so limits are per UTC
+    // day and rows read (the cost routine polling drives) have their own ceiling.
+    expect(DEFAULT_BUDGET_LIMITS.maxRequests).toBe(100_000); // Workers Free: 100k requests/day
+    expect(DEFAULT_BUDGET_LIMITS.maxRowsWritten).toBe(100_000); // D1 Free: 100k rows written/day
+    expect(DEFAULT_BUDGET_LIMITS.maxRowsRead).toBe(2_000_000); // soft ceiling inside D1 Free 5M reads/day
+    expect(DEFAULT_BUDGET_LIMITS.maxStorageBytes).toBe(500_000_000); // gauge: 500 MB safe allocation
 
     const budget = BudgetManager.getInstance();
     await budget.recordUsage(db, projectId, { requests: 100, rowsWritten: 50 });
@@ -482,10 +485,10 @@ describe('SWB-006 Final Acceptance Repairs Qualification', () => {
     let report = await budget.getReport(db, projectId);
     expect(report.requestCount).toBe(100);
 
-    // Simulate 31 days elapsed
-    const thirtyOneDaysAgo = Date.now() - 31 * 86_400_000;
-    await db.execute(`UPDATE usage_accounting SET cycle_start_at = ? WHERE project_id = ?`, [
-      thirtyOneDaysAgo,
+    // Simulate the UTC day having turned: flows reset, storage stays a gauge.
+    const previousDay = Date.now() - 86_400_000 - 1;
+    await db.execute(`UPDATE usage_accounting SET day_start_at = ? WHERE project_id = ?`, [
+      previousDay,
       projectId,
     ]);
 
@@ -500,7 +503,8 @@ describe('SWB-006 Final Acceptance Repairs Qualification', () => {
     const budget = BudgetManager.getInstance();
     await budget.setLimits(db, projectId, { maxRequests: 1234 });
     await budget.recordUsage(db, projectId, { requests: 50, rowsRead: 20, rowsWritten: 10, storageBytes: 500 });
-    await db.execute('UPDATE usage_accounting SET cycle_start_at = ? WHERE project_id = ?', [Date.now() - CYCLE_DURATION_MS - 1, projectId]);
+    // SWB-ECON-GOV-001: per-UTC-day window rather than a 30-day cycle.
+    await db.execute('UPDATE usage_accounting SET day_start_at = ? WHERE project_id = ?', [Date.now() - 86_400_000 - 1, projectId]);
     // No intervening report/read: the UPSERT itself must perform rollover.
     await Promise.all([
       budget.recordUsage(db, projectId, { requests: 2, rowsRead: 4, rowsWritten: 6 }),

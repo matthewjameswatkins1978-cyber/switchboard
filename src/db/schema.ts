@@ -82,6 +82,9 @@ CREATE TABLE IF NOT EXISTS message_deliveries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_status ON message_deliveries(project_id, recipient_id, status);
+CREATE INDEX IF NOT EXISTS idx_deliveries_unacked
+  ON message_deliveries (project_id, recipient_id)
+  WHERE status != 'ACKNOWLEDGED';
 CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_seq ON message_deliveries(project_id, recipient_id, sequence);
 
 CREATE TABLE IF NOT EXISTS endpoint_status (
@@ -92,7 +95,8 @@ CREATE TABLE IF NOT EXISTS endpoint_status (
   revision INTEGER NOT NULL DEFAULT 1,
   last_heartbeat_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  updated_by TEXT NOT NULL
+  updated_by TEXT NOT NULL,
+  receiving INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -170,6 +174,10 @@ CREATE TABLE IF NOT EXISTS usage_accounting (
   max_requests INTEGER NOT NULL DEFAULT 3000000,
   max_rows_written INTEGER NOT NULL DEFAULT 3000000,
   max_storage_bytes INTEGER NOT NULL DEFAULT 500000000,
+  max_rows_read INTEGER NOT NULL DEFAULT 2000000,
+  day_start_at INTEGER NOT NULL DEFAULT 0,
+  last_status TEXT,
+  rows_read_estimated INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 
@@ -296,12 +304,137 @@ CREATE TABLE IF NOT EXISTS access_receipts (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (actor_id, request_id)
 );
+
+CREATE TABLE IF NOT EXISTS enrolment_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  endpoint_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  reason TEXT,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied')),
+  request_token_hash TEXT NOT NULL UNIQUE,
+  requested_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  decided_by TEXT,
+  redeemed_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_enrolment_requests_project
+  ON enrolment_requests (project_id, status);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_enrolment_requests_pending
+  ON enrolment_requests (project_id, endpoint_id)
+  WHERE status = 'pending';
 `;
 
 export async function initializeSchema(db: DatabaseSession): Promise<void> {
   await db.exec(SCHEMA_SQL);
   await ensureSuspendedState(db);
   await ensureEnrolmentElection(db);
+  await ensureUsageDayWindow(db);
+  await ensureEnrolmentRequests(db);
+  await ensurePresenceReceiving(db);
+}
+
+/**
+ * SWB-CLOCK-IN-001: universal self-enrolment requests. The table ships in
+ * SCHEMA_SQL for fresh databases; this on-demand repair upgrades a database
+ * created before 0009. Additive only — never touches existing tables.
+ */
+export async function ensureEnrolmentRequests(db: DatabaseSession): Promise<boolean> {
+  const row = await db.queryFirst<{ name: string | null }>(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'enrolment_requests'`
+  );
+  if (row?.name) return false;
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS enrolment_requests (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       project_id TEXT NOT NULL REFERENCES projects(id),
+       endpoint_id TEXT NOT NULL,
+       name TEXT NOT NULL,
+       reason TEXT,
+       status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied')),
+       request_token_hash TEXT NOT NULL UNIQUE,
+       requested_at INTEGER NOT NULL,
+       decided_at INTEGER,
+       decided_by TEXT,
+       redeemed_at INTEGER
+     )`
+  );
+  await db.execute(
+    `CREATE INDEX IF NOT EXISTS idx_enrolment_requests_project
+       ON enrolment_requests (project_id, status)`
+  );
+  await db.execute(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_enrolment_requests_pending
+       ON enrolment_requests (project_id, endpoint_id)
+       WHERE status = 'pending'`
+  );
+  return true;
+}
+
+/**
+ * 0010 (SWB-TERRORBATS-ALPHA-002): truthful assignability. `receiving`
+ * records the client's declared receive readiness, set by clock-in; every
+ * assignability surface also re-checks a live credential with 'read' scope.
+ * Additive column on databases created before 0010; defaults to 0, so an
+ * identity that never announced receiving readiness is never assignable.
+ */
+export async function ensurePresenceReceiving(db: DatabaseSession): Promise<boolean> {
+  const row = await db.queryFirst<{ sql: string | null }>(
+    `SELECT sql FROM sqlite_master WHERE name = 'endpoint_status'`
+  );
+  if (!row?.sql || row.sql.includes('receiving')) return false;
+  await db.execute(`ALTER TABLE endpoint_status ADD COLUMN receiving INTEGER NOT NULL DEFAULT 0`);
+  await db.execute(
+    `CREATE INDEX IF NOT EXISTS idx_deliveries_unacked
+       ON message_deliveries (project_id, recipient_id)
+       WHERE status != 'ACKNOWLEDGED'`
+  );
+  return true;
+}
+
+/**
+ * SWB-ECON-GOV-001: free-tier counters are daily, but usage_accounting was
+ * created with 30-day semantics and no read budget at all. Additive repair for
+ * an existing database: new columns only, then two compatibility corrections.
+ *
+ *  - Limits were monthly (3,000,000 = 100k/day x 30). Only values still at that
+ *    untouched legacy default are rewritten to the daily figure; an operator's
+ *    deliberately customised cap is never silently rescaled.
+ *  - A month of counters cannot be attributed to a single day, so the window is
+ *    anchored at the row's last update and the normal UTC rollover zeroes the
+ *    flows on first read. Nothing is deleted and the error direction is safe:
+ *    a fresh window under-reports rather than throttling on month-old usage.
+ *
+ * Storage stays a gauge and is never reset.
+ */
+export async function ensureUsageDayWindow(db: DatabaseSession): Promise<boolean> {
+  const row = await db.queryFirst<{ sql: string | null }>(
+    `SELECT sql FROM sqlite_master WHERE name = 'usage_accounting'`
+  );
+  if (!row?.sql) return false;
+
+  let changed = false;
+  const add = async (marker: string, ddl: string): Promise<void> => {
+    if (row.sql!.includes(marker)) return;
+    await db.execute(`ALTER TABLE usage_accounting ADD COLUMN ${ddl}`);
+    changed = true;
+  };
+
+  await add('max_rows_read', 'max_rows_read INTEGER NOT NULL DEFAULT 2000000');
+  await add('day_start_at', 'day_start_at INTEGER NOT NULL DEFAULT 0');
+  await add('last_status', 'last_status TEXT');
+  await add('rows_read_estimated', 'rows_read_estimated INTEGER NOT NULL DEFAULT 0');
+
+  if (changed) {
+    await db.execute(`UPDATE usage_accounting SET max_requests = 100000 WHERE max_requests = 3000000`);
+    await db.execute(`UPDATE usage_accounting SET max_rows_written = 100000 WHERE max_rows_written = 3000000`);
+    await db.execute(
+      `UPDATE usage_accounting SET day_start_at = (updated_at / 86400000) * 86400000 WHERE day_start_at = 0`
+    );
+  }
+  return changed;
 }
 
 /**
@@ -336,6 +469,10 @@ export async function ensureSuspendedState(db: DatabaseSession): Promise<boolean
     `SELECT sql FROM sqlite_master WHERE name = 'endpoint_status'`
   );
   if (row?.sql?.includes("'suspended'")) return false;
+  // ALPHA-002: the rebuild carries the current shape of endpoint_status,
+  // including the receiving column (defaulting legacy rows to 0 — an
+  // identity that never announced receiving readiness is not assignable)
+  // and the unacked-delivery partial index.
   await db.execute(`CREATE TABLE endpoint_status_new (
   endpoint_id TEXT PRIMARY KEY REFERENCES endpoints(id) ON DELETE CASCADE,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -344,8 +481,14 @@ export async function ensureSuspendedState(db: DatabaseSession): Promise<boolean
   revision INTEGER NOT NULL DEFAULT 1,
   last_heartbeat_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  updated_by TEXT NOT NULL
+  updated_by TEXT NOT NULL,
+  receiving INTEGER NOT NULL DEFAULT 0
 )`);
+  await db.execute(
+    `CREATE INDEX IF NOT EXISTS idx_deliveries_unacked
+       ON message_deliveries (project_id, recipient_id)
+       WHERE status != 'ACKNOWLEDGED'`
+  );
   await db.execute(`INSERT INTO endpoint_status_new
   (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by)
   SELECT endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by

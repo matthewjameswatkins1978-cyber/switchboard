@@ -154,8 +154,11 @@ beforeAll(async () => {
   d1 = await runtime.getD1Database('DB');
   // 0005 is included because suspension state lives there: the withdrawal
   // boundary cannot be tested against a schema that cannot represent it.
+  // 0010 is included because assignability surfaces now read
+  // endpoint_status.receiving (SWB-TERRORBATS-ALPHA-002): the withdrawal
+  // boundary must hold on the schema the candidate release actually ships.
   for (const file of ['0001_initial_schema.sql', '0005_suspended_state.sql',
-    '0006_access_grants.sql', '0007_enrolment_election.sql']) {
+    '0006_access_grants.sql', '0007_enrolment_election.sql', '0010_presence_receiving.sql']) {
     const sql = readFileSync(join('src/db/migrations', file), 'utf8');
     await d1.batch(statements(sql).map(s => d1.prepare(s)));
   }

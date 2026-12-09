@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { applyCurrentD1Schema } from '../support/migrations.js';
 import { AuthService } from '../../src/auth/auth-service.js';
 import { D1Adapter, type D1DatabaseLike } from '../../src/db/d1-adapter.js';
 import type { AuthPrincipal } from '../../src/core/types.js';
@@ -36,31 +37,8 @@ const post = (path: string, body: unknown) => runtime.dispatchFetch(origin + pat
   method: 'POST', headers: auth(adminToken), body: JSON.stringify(body),
 });
 
-const MIGRATIONS = [
-  '0001_initial_schema.sql',
-  '0002_work_records.sql',
-  '0003_work_event_receipts.sql',
-  '0004_work_episodes.sql',
-  '0005_suspended_state.sql',
-  '0006_access_grants.sql',
-  '0007_enrolment_election.sql',
-];
-
-async function applyMigrationsTo(binding: { prepare(sql: string): unknown; batch(statements: unknown[]): Promise<unknown> }): Promise<void> {
-  for (const name of MIGRATIONS) {
-    // Strip line comments first: splitting on ';' alone breaks on a comment
-    // that itself contains a semicolon.
-    const sql = readFileSync(join('src/db/migrations', name), 'utf8')
-      .split('\n').map((line) => (line.trim().startsWith('--') ? '' : line)).join('\n');
-    const statements = sql.split(';').map((s) => s.trim()).filter(Boolean);
-    if (statements.length) await binding.batch(statements.map((s) => binding.prepare(s)));
-  }
-}
-
 async function applyMigrations(): Promise<void> {
-  // D1 exec() only takes one statement per line, so the multi-statement
-  // initializeSchema helper cannot run here; the migrations are the same DDL.
-  await applyMigrationsTo(d1);
+  await applyCurrentD1Schema(d1);
 }
 
 async function seed(): Promise<void> {

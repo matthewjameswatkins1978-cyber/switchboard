@@ -241,6 +241,57 @@ export function createPlugMcpServer(plug: SwitchboardPlug): McpServer {
     }
   );
 
+  // 8b/8c. SWB-CLOCK-IN-001: sb_clock_in / sb_clock_out. Announce real
+  // availability (enrolled is NOT ready) and withdraw only availability on
+  // the way out — credentials, grants and mailbox contents are preserved and
+  // the unacked-delivery count is reported so the agent can drain first.
+  server.tool(
+    'sb_clock_in',
+    'Announce this endpoint as available: enrolled is NOT ready; clocking in makes it receiving and assignable. Pass receiving:false when no receive route is established.',
+    {
+      receiving: z
+        .boolean()
+        .optional()
+        .describe(
+          'Declare whether this endpoint has an established receive route (default true). Required false for dispatch-incapable clients.'
+        ),
+    },
+    async (params) => {
+      try {
+        const result = await plug.clockIn({ receiving: params.receiving });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: (err as Error).message }],
+        };
+      }
+    }
+  );
+
+  server.tool(
+    'sb_clock_out',
+    'Withdraw availability without touching credentials, grants or mailbox; reports unacked deliveries to drain first',
+    {
+      note: z.string().max(512).optional().describe('Optional reason recorded on the status trail'),
+    },
+    async (params) => {
+      try {
+        const result = await plug.clockOut(params.note);
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: (err as Error).message }],
+        };
+      }
+    }
+  );
+
   // 9. sb_endpoints
   server.tool(
     'sb_endpoints',

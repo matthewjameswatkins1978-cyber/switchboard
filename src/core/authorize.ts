@@ -43,6 +43,13 @@ export const OP_SCOPES: Record<string, Scope> = {
   sendMessage: 'write',
   acknowledge: 'write',
   updateStatus: 'write',
+  // SWB-CLOCK-IN-001: presence announcements by the identity itself. Write-
+  // gated like updateStatus; enrolled identities hold [read, write], so an
+  // offline-but-enrolled agent can clock in, and clock-out needs the same
+  // self authority. Never callable for suspended/retired identities (the
+  // transition guard blocks both inside the status path).
+  clockIn: 'write',
+  clockOut: 'write',
   createChannel: 'write',
   addChannelMember: 'write',
   requeueDeadLetter: 'write',

@@ -14,6 +14,8 @@ import type {
   BoardSummary,
   ExportData,
   DeliveryStatus,
+  ClockInResult,
+  ClockOutResult,
   SyncItemError,
   BackupRecord,
 } from './types.js';
@@ -31,6 +33,36 @@ import { sha256 } from '../auth/auth-service.js';
 import { calculateRecommendedNextSync, isPresenceStale, DEFAULT_TIMINGS } from './timings.js';
 import { MetricsCollector } from './metrics.js';
 import { BudgetManager } from '../operations/budget.js';
+
+/**
+ * SWB-ECON-GOV-001: charge one inbox read at its real cost when the store
+ * reports it (D1 does), otherwise at a labelled estimate of the rows the read
+ * actually touched. Exactly one row update per read, independent of mailbox
+ * size; nothing is written for presence, cursor position or acknowledgement.
+ *
+ * A module function rather than a method: the default-deny scope guard treats
+ * every prototype method as a public operation, and this is not one.
+ */
+async function chargeInboxRead(
+  db: DatabaseSession,
+  principal: AuthPrincipal,
+  estimatedRows: number,
+  withAdvice = false
+): Promise<{ recommendedNextPollMs: number } | undefined> {
+  const metrics = db.takeQueryMetrics?.();
+  const actual = metrics?.rowsRead;
+  const delta = {
+    requests: 1,
+    rowsRead: metrics?.rowsReadEstimated ? Math.max(actual ?? 0, estimatedRows) : actual ?? estimatedRows,
+    rowsReadEstimated: actual === undefined || metrics?.rowsReadEstimated === true,
+  };
+  const budget = BudgetManager.getInstance();
+  if (!withAdvice) {
+    await budget.recordUsage(db, principal.projectId, delta);
+    return undefined;
+  }
+  return await budget.chargeAndAdvise(db, principal.projectId, delta);
+}
 import type { BackupStorage } from '../operations/backup-storage.js';
 import { FileBackupStorage } from '../operations/backup-storage.js';
 
@@ -47,6 +79,33 @@ export async function computeEnvelopeHash(input: OutgoingMessageInput): Promise<
     evidenceRefs: input.evidenceRefs ?? null,
   });
   return await sha256(canonical);
+}
+
+/**
+ * Live, server-side receive gate (ALPHA-002): at least one unexpired,
+ * unrevoked credential for this identity currently carries the 'read'
+ * scope. Module-level so it is never mistaken for a public operation;
+ * called on every assignability surface so permission changes after
+ * clock-in are reflected without waiting for the next clock-in.
+ */
+async function hasLiveReadScope(
+  db: DatabaseSession,
+  projectId: string,
+  endpointId: string,
+  now = Date.now()
+): Promise<boolean> {
+  const rows = await db.query<{ scopes: string; revoked: number; expires_at: number | null }>(
+    `SELECT scopes, revoked, expires_at FROM credentials
+     WHERE project_id = ? AND endpoint_id = ? AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?)`,
+    [projectId, endpointId, now]
+  );
+  return rows.some((r) => {
+    try {
+      return (JSON.parse(r.scopes) as string[]).includes('read');
+    } catch {
+      return false;
+    }
+  });
 }
 
 /**
@@ -80,6 +139,40 @@ function statusTransitionError(
 function assertStatusTransition(current: string | null, next: string): void {
   const err = statusTransitionError(current, next);
   if (err) throw new SwitchboardError(err.code, err.message);
+}
+
+/**
+ * Map one joined delivery row to the wire envelope.
+ *
+ * SWB-ECON-SERVER-001: extracted so the watermark path and the legacy offset
+ * path cannot drift apart — both must return exactly the same envelope for the
+ * same row, only the selection strategy differs.
+ */
+function toEnvelope(r: any): MessageEnvelope {
+  let payload: unknown = null;
+  try {
+    payload = JSON.parse(r.payload);
+  } catch {
+    payload = r.payload;
+  }
+  return {
+    id: r.id,
+    senderId: r.sender_id,
+    projectId: r.project_id,
+    recipientType: r.recipient_type,
+    recipientId: r.recipient_id,
+    kind: r.kind,
+    subject: r.subject,
+    payload,
+    priority: r.priority,
+    threadId: r.thread_id,
+    replyToId: r.reply_to_id,
+    evidenceRefs: r.evidence_refs ? JSON.parse(r.evidence_refs) : null,
+    serverCreatedAt: r.created_at,
+    deliverySequence: r.sequence,
+    deliveryStatus: r.status,
+    acknowledgedAt: r.acknowledged_at,
+  };
 }
 
 export class SwitchboardService {
@@ -123,25 +216,35 @@ export class SwitchboardService {
   /**
    * Decodes an opaque cursor string into a numeric sequence
    */
-  decodeCursor(cursorStr?: string): number {
-    if (!cursorStr) return 0;
-    try {
-      let json = '';
-      if (typeof Buffer !== 'undefined') {
-        json = Buffer.from(cursorStr, 'base64').toString('utf8');
-      } else {
-        json = atob(cursorStr);
-      }
-      const parsed = JSON.parse(json);
-      if (typeof parsed.seq === 'number' && Number.isFinite(parsed.seq)) {
-        return parsed.seq;
-      }
-      return 0;
-    } catch {
-      // If client passed a raw number string
-      const num = Number(cursorStr);
-      return Number.isFinite(num) ? num : 0;
+  /**
+   * Strict form for caller-supplied input: null instead of 0 when the value is
+   * not a cursor this server could have issued. Accepts the opaque token and a
+   * plain numeric string (the legacy tolerance), and nothing else.
+   */
+  decodeCursorStrict(cursorStr?: string): number | null {
+    if (typeof cursorStr !== 'string' || cursorStr === '') return null;
+    const valid = (value: unknown): value is number =>
+      typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+    // Legacy callers may pass a decimal sequence; never coerce booleans,
+    // null, fractional values, scientific notation or whitespace to zero.
+    if (/^\d+$/.test(cursorStr)) {
+      const sequence = Number(cursorStr);
+      return valid(sequence) ? sequence : null;
     }
+    try {
+      const json = typeof Buffer !== 'undefined'
+        ? Buffer.from(cursorStr, 'base64').toString('utf8')
+        : atob(cursorStr);
+      const parsed = JSON.parse(json) as { seq?: unknown; v?: unknown } | null;
+      if (parsed?.v !== 1 || !valid(parsed.seq)) return null;
+      return this.encodeCursor(parsed.seq) === cursorStr ? parsed.seq : null;
+    } catch {
+      return null;
+    }
+  }
+
+  decodeCursor(cursorStr?: string): number {
+    return this.decodeCursorStrict(cursorStr) ?? 0;
   }
 
   /**
@@ -415,6 +518,12 @@ export class SwitchboardService {
     const start = Date.now();
     try {
       const validated = SyncRequestSchema.parse(request);
+      // Empty string is the documented explicit reset used by SwitchboardClient.
+      const fromSeq = validated.sinceCursor === undefined || validated.sinceCursor === ''
+        ? 0 : this.decodeCursorStrict(validated.sinceCursor);
+      if (fromSeq === null) {
+        throw new SwitchboardError('INVALID_INPUT', 'sinceCursor is not a cursor this server issued');
+      }
       const budgetReport = await BudgetManager.getInstance().getReport(this.db, principal.projectId);
 
       const result = await this.db.transaction(async (tx) => {
@@ -439,7 +548,7 @@ export class SwitchboardService {
               errors.push({
                 id: msg.id,
                 code: 'THROTTLED',
-                message: `Monthly resource budget for project '${principal.projectId}' exceeded (${budgetReport.highestPercent}%). Throttling non-urgent operations.`,
+                message: `Daily resource budget for project '${principal.projectId}' exceeded (${budgetReport.highestPercent}%). Throttling non-urgent operations.`,
               });
               continue;
             }
@@ -568,7 +677,6 @@ export class SwitchboardService {
         // 4. Retrieve inbound messages (read scope; a credential without it
         // completes the sync with an empty inbox and a synthetic error)
         const canRead = hasScope(principal, 'read');
-        const fromSeq = this.decodeCursor(validated.sinceCursor);
         const limit = Math.min(validated.limit ?? MAX_BATCH_MESSAGES, MAX_BATCH_MESSAGES);
 
         // Monotonic sequence query
@@ -598,7 +706,7 @@ export class SwitchboardService {
             ])
           : [];
 
-        const hasMore = rows.length > limit;
+        let hasMore = rows.length > limit;
         const pageRows = rows.slice(0, limit);
 
         let maxSeqSeen = fromSeq;
@@ -644,7 +752,8 @@ export class SwitchboardService {
 
           const envBytes = new TextEncoder().encode(JSON.stringify(envelope)).length;
           if (aggregateBytes + envBytes > MAX_AGGREGATE_BATCH_BYTES && inboundMessages.length > 0) {
-            // Aggregate byte ceiling reached
+            // More rows remain even when the SQL page was shorter than limit.
+            hasMore = true;
             break;
           }
 
@@ -713,17 +822,26 @@ export class SwitchboardService {
         };
       });
 
+      // Prefer the store's own rows_read for this request; fall back to the
+      // inbound count as a labelled estimate rather than claiming zero cost.
+      const queryMetrics = this.db.takeQueryMetrics?.();
+      const syncRowsRead = queryMetrics?.rowsReadEstimated
+        ? Math.max(queryMetrics.rowsRead ?? 0, result.inboundMessages.length)
+        : queryMetrics?.rowsRead ?? result.inboundMessages.length;
+      const syncRowsReadEstimated = queryMetrics?.rowsRead === undefined || queryMetrics.rowsReadEstimated === true;
+
       this.metrics.recordOperation({
         operation: 'sync',
         outcome: 'success',
         durationMs: Date.now() - start,
-        rowsRead: result.inboundMessages.length,
+        rowsRead: syncRowsRead,
         rowsWritten: result.storedReceipts.length + result.acknowledgedReceipts.length,
       });
 
       await BudgetManager.getInstance().recordUsage(this.db, principal.projectId, {
         requests: 1,
-        rowsRead: result.inboundMessages.length,
+        rowsRead: syncRowsRead,
+        rowsReadEstimated: syncRowsReadEstimated,
         rowsWritten: result.storedReceipts.length + result.acknowledgedReceipts.length,
       });
 
@@ -743,11 +861,87 @@ export class SwitchboardService {
    */
   async getInbox(
     principal: AuthPrincipal,
-    options?: { limit?: number; offset?: number }
-  ): Promise<{ deliveries: MessageEnvelope[]; total: number }> {
+    options?: { limit?: number; offset?: number; sinceSequence?: number; sinceCursor?: string }
+  ): Promise<{
+    deliveries: MessageEnvelope[];
+    total: number | null;
+    hasMore?: boolean;
+    nextSince?: number;
+    nextCursor?: string;
+    /** Present only when the window is under pressure; a floor on client cadence. */
+    advice?: { recommendedNextPollMs: number };
+  }> {
     requireOp(principal, 'getInbox');
-    const limit = Math.min(options?.limit ?? MAX_BATCH_MESSAGES, MAX_BATCH_MESSAGES);
+    const limit = options?.limit ?? MAX_BATCH_MESSAGES;
     const offset = options?.offset ?? 0;
+    const validInteger = (n: number) => Number.isSafeInteger(n) && n >= 0;
+    if (!validInteger(limit) || limit < 1 || limit > MAX_BATCH_MESSAGES ||
+        !validInteger(offset) ||
+        (options?.sinceSequence !== undefined && !validInteger(options.sinceSequence))) {
+      throw new SwitchboardError('INVALID_INPUT', 'limit, offset or since_sequence is outside the allowed integer range');
+    }
+    // An explicit valid integer wins. A malformed supplied watermark must
+    // never silently select the expensive legacy full-mailbox read.
+    const watermark = options?.sinceSequence ??
+      (options?.sinceCursor === undefined ? null : this.decodeCursorStrict(options.sinceCursor));
+    if (options?.sinceSequence === undefined && options?.sinceCursor !== undefined && watermark === null) {
+      throw new SwitchboardError('INVALID_INPUT', 'since_cursor is not a cursor this server issued');
+    }
+
+    // SWB-ECON-SERVER-001: bounded incremental pull for routine polling.
+    //
+    // A watermark read is constant-cost: no COUNT and no OFFSET, one bounded
+    // range walk over idx_deliveries_recipient_seq, and only the rows actually
+    // returned are touched. `limit + 1` is fetched so `hasMore` is proven
+    // rather than inferred from a full page.
+    //
+    // `since_cursor` is the same opaque token `sync` returns, decoded with the
+    // existing decodeCursor (which also tolerates a numeric string), so clients
+    // that already persist a cursor need no change. An explicit integer
+    // `sinceSequence` wins when both are supplied.
+    if (watermark !== null) {
+      const page = await this.db.query<any>(
+        `SELECT
+           m.id, m.sender_id, m.project_id, m.recipient_type, m.recipient_id,
+           m.kind, m.subject, m.payload, m.priority, m.thread_id, m.reply_to_id,
+           m.evidence_refs, m.created_at,
+           d.sequence, d.status, d.acknowledged_at
+         FROM message_deliveries d
+         JOIN messages m ON d.project_id = m.project_id AND d.sender_id = m.sender_id AND d.message_id = m.id
+         WHERE d.project_id = ? AND d.recipient_id = ? AND d.status != 'ACKNOWLEDGED' AND d.sequence > ?
+         ORDER BY d.sequence ASC
+         LIMIT ?`,
+        [principal.projectId, principal.endpointId, watermark, limit + 1]
+      );
+
+      const hasMore = page.length > limit;
+      const bounded = hasMore ? page.slice(0, limit) : page;
+      const deliveries = bounded.map(toEnvelope);
+      // Last-seen, never max-sequence: a bounded page must not advance the
+      // caller past rows it did not receive. An empty page leaves the
+      // watermark exactly where the caller put it.
+      const nextSince = deliveries.length > 0
+        ? Number(bounded[bounded.length - 1].sequence)
+        : watermark;
+
+      // Charge the routine read at its real cost: one row update, and the
+      // number charged comes from the store rather than the page size.
+      const advice = await chargeInboxRead(
+        this.db,
+        principal,
+        deliveries.length + (hasMore ? 1 : 0),
+        true
+      );
+
+      return {
+        deliveries,
+        total: null,
+        hasMore,
+        nextSince,
+        nextCursor: this.encodeCursor(nextSince),
+        ...(advice ? { advice } : {}),
+      };
+    }
 
     const totalRow = await this.db.queryFirst<{ cnt: number }>(
       `SELECT COUNT(*) as cnt FROM message_deliveries
@@ -769,38 +963,19 @@ export class SwitchboardService {
       [principal.projectId, principal.endpointId, limit, offset]
     );
 
-    const deliveries: MessageEnvelope[] = rows.map((r) => {
-      let payload: unknown = null;
-      try {
-        payload = JSON.parse(r.payload);
-      } catch {
-        payload = r.payload;
-      }
-      return {
-        id: r.id,
-        senderId: r.sender_id,
-        projectId: r.project_id,
-        recipientType: r.recipient_type,
-        recipientId: r.recipient_id,
-        kind: r.kind,
-        subject: r.subject,
-        payload,
-        priority: r.priority,
-        threadId: r.thread_id,
-        replyToId: r.reply_to_id,
-        evidenceRefs: r.evidence_refs ? JSON.parse(r.evidence_refs) : null,
-        serverCreatedAt: r.created_at,
-        deliverySequence: r.sequence,
-        deliveryStatus: r.status,
-        acknowledgedAt: r.acknowledged_at,
-      };
-    });
+    const deliveries: MessageEnvelope[] = rows.map(toEnvelope);
+
+    // The legacy explicit read still pays for the COUNT it asked for, so charge
+    // the counted rows rather than the page. This is the operator/back-compat
+    // path; the routine path is the watermark branch above.
+    await chargeInboxRead(this.db, principal, Math.max(totalRow?.cnt ?? 0, rows.length));
 
     return {
       deliveries,
       total: totalRow?.cnt ?? 0,
     };
   }
+
 
   /**
    * Explicit acknowledgement of deliveries (repeat-safe)
@@ -1016,13 +1191,20 @@ export class SwitchboardService {
   }
 
   /**
-   * List endpoints in project and check stale presence
+   * List endpoints in project and check stale presence.
+   *
+   * ALPHA-002 (truthful assignability): an identity appears assignable only
+   * when it holds ALL of — agent role, available state, fresh presence, a
+   * declared-and-accepted receive announcement (endpoint_status.receiving,
+   * set by clock-in) and a live server-side credential carrying the 'read'
+   * scope. The scope check re-resolves durable credential state on every
+   * read, so permission changes after clock-in take effect immediately.
    */
   async listEndpoints(principal: AuthPrincipal): Promise<EndpointStatusRecord[]> {
     requireOp(principal, 'listEndpoints');
     const rows = await this.db.query<any>(
-      `SELECT e.id as endpoint_id, e.project_id, s.state, s.description,
-              s.revision, s.last_heartbeat_at, s.updated_at, s.updated_by
+      `SELECT e.id as endpoint_id, e.project_id, e.role, s.state, s.description,
+              s.revision, s.last_heartbeat_at, s.updated_at, s.updated_by, s.receiving
        FROM endpoints e
        LEFT JOIN endpoint_status s ON e.id = s.endpoint_id AND e.project_id = s.project_id
        WHERE e.project_id = ?
@@ -1030,14 +1212,33 @@ export class SwitchboardService {
       [principal.projectId]
     );
 
+    const credRows = await this.db.query<{ endpoint_id: string; scopes: string }>(
+      `SELECT endpoint_id, scopes FROM credentials
+       WHERE project_id = ? AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?)`,
+      [principal.projectId, Date.now()]
+    );
+    const liveReadScopes = new Set<string>();
+    for (const c of credRows) {
+      try {
+        if ((JSON.parse(c.scopes) as string[]).includes('read')) liveReadScopes.add(c.endpoint_id);
+      } catch {
+        // unparseable scope grant proves nothing — fail closed
+      }
+    }
+
     const now = Date.now();
     return rows.map((r) => {
       const lastHb = r.last_heartbeat_at ?? r.updated_at ?? 0;
       const stale = isPresenceStale(lastHb, now);
+      const state = stale && r.state !== 'offline' ? 'stale' : r.state ?? 'available';
+      const receiving = Boolean(r.receiving) && liveReadScopes.has(r.endpoint_id);
       return {
         endpointId: r.endpoint_id,
         projectId: r.project_id,
-        state: stale && r.state !== 'offline' ? 'stale' : r.state ?? 'available',
+        role: r.role,
+        assignable: r.role === 'agent' && state === 'available' && !stale && receiving,
+        receiving,
+        state,
         description: r.description ?? null,
         revision: r.revision ?? 1,
         lastHeartbeatAt: lastHb,
@@ -1049,14 +1250,19 @@ export class SwitchboardService {
   }
 
   /**
-   * Get single endpoint status
+   * Get single endpoint status. Assignability uses the same full gate as
+   * listEndpoints (role + available + fresh presence + declared receiving +
+   * live 'read' credential), so a single-endpoint view can never disagree
+   * with the board.
    */
   async getStatus(principal: AuthPrincipal, endpointId: string): Promise<EndpointStatusRecord> {
     requireOp(principal, 'getStatus');
     const row = await this.db.queryFirst<any>(
-      `SELECT endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by
-       FROM endpoint_status
-       WHERE endpoint_id = ? AND project_id = ?`,
+      `SELECT s.endpoint_id, s.project_id, s.state, s.description, s.revision,
+              s.last_heartbeat_at, s.updated_at, s.updated_by, s.receiving, e.role
+       FROM endpoint_status s
+       JOIN endpoints e ON e.id = s.endpoint_id AND e.project_id = s.project_id
+       WHERE s.endpoint_id = ? AND s.project_id = ?`,
       [endpointId, principal.projectId]
     );
 
@@ -1066,10 +1272,12 @@ export class SwitchboardService {
 
     const now = Date.now();
     const stale = isPresenceStale(row.last_heartbeat_at, now);
+    const receiving = Boolean(row.receiving) && (await hasLiveReadScope(this.db, principal.projectId, endpointId, now));
 
     return {
       endpointId: row.endpoint_id,
       projectId: row.project_id,
+      role: row.role,
       state: stale && row.state !== 'offline' ? 'stale' : row.state,
       description: row.description,
       revision: row.revision,
@@ -1077,6 +1285,8 @@ export class SwitchboardService {
       updatedAt: row.updated_at,
       updatedBy: row.updated_by,
       isStale: stale,
+      receiving,
+      assignable: row.role === 'agent' && row.state === 'available' && !stale && receiving,
     };
   }
 
@@ -1133,6 +1343,109 @@ export class SwitchboardService {
     });
 
     return await this.getStatus(principal, principal.endpointId);
+  }
+
+  /**
+   * SWB-CLOCK-IN-001 + ALPHA-002: clock-in establishes real availability.
+   * Reuses the standard status path so lifecycle guards apply (suspended or
+   * retired identities cannot clock in). Two Alpha-002 corrections:
+   *
+   * 1. Active work is preserved. Reconnecting must never overwrite busy,
+   *    blocked or waiting states while an assignment is unresolved; the
+   *    reconnect refreshes presence and keeps the working state. Only
+   *    offline, absent or stale presence transitions to available.
+   * 2. Receiving readiness is declared AND proven. The clock-in act is the
+   *    client's receive-route announcement (a client that has NOT
+   *    established a receive route downgrades it with receiving:false),
+   *    and the server independently requires a live credential with 'read'
+   *    scope — an authenticated identity alone is not evidence of
+   *    readiness, and a write-only credential can never receive.
+   */
+  async clockIn(principal: AuthPrincipal, input?: { receiving?: boolean }): Promise<ClockInResult> {
+    requireOp(principal, 'clockIn');
+    const declared = input?.receiving !== false;
+    const hasReadScope = await hasLiveReadScope(this.db, principal.projectId, principal.endpointId);
+    const receiving = declared && hasReadScope;
+
+    const now = Date.now();
+    const result = await this.db.transaction(async (tx) => {
+      const existing = await tx.queryFirst<{ state: string | null }>(
+        `SELECT state FROM endpoint_status WHERE endpoint_id = ? AND project_id = ?`,
+        [principal.endpointId, principal.projectId]
+      );
+      const lifecycle = statusTransitionError(existing?.state ?? null, 'available');
+      if (lifecycle) throw new SwitchboardError(lifecycle.code, lifecycle.message);
+      const activeWork =
+        existing?.state === 'busy' || existing?.state === 'blocked' || existing?.state === 'waiting';
+      const state = activeWork ? (existing!.state as EndpointState) : 'available';
+      const description = activeWork ? 'Reconnected; active work preserved' : 'Clocked in';
+      await tx.execute(
+        `INSERT INTO endpoint_status
+         (endpoint_id, project_id, state, description, revision, last_heartbeat_at, updated_at, updated_by, receiving)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+         ON CONFLICT(endpoint_id) DO UPDATE SET
+           state = excluded.state,
+           description = excluded.description,
+           revision = endpoint_status.revision + 1,
+           last_heartbeat_at = excluded.last_heartbeat_at,
+           updated_at = excluded.updated_at,
+           updated_by = excluded.updated_by,
+           receiving = excluded.receiving`,
+        [
+          principal.endpointId,
+          principal.projectId,
+          state,
+          description,
+          now,
+          now,
+          principal.endpointId,
+          receiving ? 1 : 0,
+        ]
+      );
+      return state;
+    });
+
+    return {
+      endpointId: principal.endpointId,
+      projectId: principal.projectId,
+      state: result,
+      receiving,
+      assignable: principal.role === 'agent' && result === 'available' && receiving,
+      clockedInAt: now,
+    };
+  }
+
+  /**
+   * SWB-CLOCK-IN-001: clock-out withdraws availability only. Credentials,
+   * access grants and durable work are preserved — no expiry, no revocation.
+   * Returns the unacked-delivery count so the agent can drain its mailbox
+   * before going quiet; deliveries continue to accumulate for a clocked-out
+   * identity and are received on its next clock-in.
+   */
+  async clockOut(principal: AuthPrincipal, note?: string): Promise<ClockOutResult> {
+    requireOp(principal, 'clockOut');
+    const status = await this.updateStatus(principal, {
+      state: 'offline',
+      description: note ? `Clocked out: ${note}` : 'Clocked out',
+    });
+    // Bounded count (ALPHA-002): a heavy mailbox must not turn clock-out
+    // into a full-table scan. The value is capped at 100 — 100 means "at
+    // least 100 outstanding deliveries".
+    const unacked = await this.db.queryFirst<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM (
+         SELECT 1 FROM message_deliveries
+         WHERE project_id = ? AND recipient_id = ? AND status != 'ACKNOWLEDGED'
+         LIMIT 101
+       )`,
+      [principal.projectId, principal.endpointId]
+    );
+    return {
+      endpointId: principal.endpointId,
+      projectId: principal.projectId,
+      state: status.state,
+      unackedDeliveries: Math.min(unacked?.cnt ?? 0, 100),
+      clockedOutAt: Date.now(),
+    };
   }
 
   /**

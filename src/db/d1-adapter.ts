@@ -1,4 +1,4 @@
-import type { DatabaseSession, ExecResult } from './database.js';
+import type { DatabaseSession, ExecResult, QueryMetrics } from './database.js';
 
 export interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
@@ -26,7 +26,7 @@ export class D1TransactionSession implements DatabaseSession {
   private stagedMessages: Map<string, any> = new Map();
   private stagedStatuses: Map<string, any> = new Map();
 
-  constructor(d1: D1DatabaseLike) {
+  constructor(d1: D1DatabaseLike, private readonly capture: (meta: unknown, estimatedRows?: number) => void = () => {}) {
     this.d1 = d1;
   }
 
@@ -34,6 +34,7 @@ export class D1TransactionSession implements DatabaseSession {
     const safeParams = sanitizeParams(params);
     const stmt = this.d1.prepare(sql).bind(...safeParams);
     const res = await stmt.all<T>();
+    this.capture(res.meta, res.results?.length ?? 0);
     return res.results ?? [];
   }
 
@@ -45,6 +46,7 @@ export class D1TransactionSession implements DatabaseSession {
     if (normalized.includes('MAX_SEQ') || (normalized.includes('MAX(SEQUENCE)') && normalized.includes('MESSAGE_DELIVERIES'))) {
       const stmt = this.d1.prepare(sql).bind(...safeParams);
       const row = await stmt.first<any>();
+      this.capture(undefined, 1);
       const dbMax = row?.max_seq ? Number(row.max_seq) : 0;
 
       const projectId = String(safeParams[0] ?? '');
@@ -77,6 +79,7 @@ export class D1TransactionSession implements DatabaseSession {
 
     const stmt = this.d1.prepare(sql).bind(...safeParams);
     const row = await stmt.first<T>();
+    this.capture(undefined, 1);
     return row ?? null;
   }
 
@@ -153,6 +156,7 @@ export class D1TransactionSession implements DatabaseSession {
 
   async exec(sql: string): Promise<void> {
     await this.d1.exec(sql);
+    this.capture(undefined, 1);
   }
 
   async transaction<T>(fn: (tx: DatabaseSession) => Promise<T>): Promise<T> {
@@ -161,7 +165,8 @@ export class D1TransactionSession implements DatabaseSession {
 
   async commit(): Promise<void> {
     if (this.stagedStatements.length > 0) {
-      await this.d1.batch(this.stagedStatements);
+      const results = await this.d1.batch(this.stagedStatements);
+      for (const result of results) this.capture(result.meta, 1);
       this.stagedStatements = [];
       this.stagedMaxSequence.clear();
       this.stagedMessages.clear();
@@ -184,21 +189,53 @@ export class D1Adapter implements DatabaseSession {
     this.d1 = d1;
   }
 
+  private metrics = { rowsRead: 0, rowsWritten: 0, readSeen: false, writeSeen: false, rowsReadEstimated: false };
+
+  // Keep actual statement costs, even inside a batched transaction. D1's
+  // first() and exec() do not expose rows_read, so flag the mixed total and
+  // add a conservative estimate rather than claiming the whole cost is exact.
+  private captureMeta(meta: unknown, estimatedRows = 1): void {
+    const m = meta as { rows_read?: number; rows_written?: number } | undefined;
+    this.metrics.readSeen = true;
+    if (typeof m?.rows_read === 'number' && Number.isFinite(m.rows_read) && m.rows_read >= 0) {
+      this.metrics.rowsRead += m.rows_read;
+    } else {
+      this.metrics.rowsRead += estimatedRows;
+      this.metrics.rowsReadEstimated = true;
+    }
+    if (typeof m?.rows_written === 'number' && Number.isFinite(m.rows_written) && m.rows_written >= 0) {
+      this.metrics.rowsWritten += m.rows_written;
+      this.metrics.writeSeen = true;
+    }
+  }
+
+  takeQueryMetrics(): QueryMetrics {
+    const taken: QueryMetrics = {
+      ...(this.metrics.readSeen ? { rowsRead: this.metrics.rowsRead, rowsReadEstimated: this.metrics.rowsReadEstimated } : {}),
+      ...(this.metrics.writeSeen ? { rowsWritten: this.metrics.rowsWritten } : {}),
+    };
+    this.metrics = { rowsRead: 0, rowsWritten: 0, readSeen: false, writeSeen: false, rowsReadEstimated: false };
+    return taken;
+  }
+
   async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
     const stmt = this.d1.prepare(sql).bind(...sanitizeParams(params));
     const res = await stmt.all<T>();
+    this.captureMeta(res.meta, res.results?.length ?? 0);
     return res.results ?? [];
   }
 
   async queryFirst<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | null> {
     const stmt = this.d1.prepare(sql).bind(...sanitizeParams(params));
     const row = await stmt.first<T>();
+    this.captureMeta(undefined, 1);
     return row ?? null;
   }
 
   async execute(sql: string, params: unknown[] = []): Promise<ExecResult> {
     const stmt = this.d1.prepare(sql).bind(...sanitizeParams(params));
     const res = await stmt.run();
+    this.captureMeta(res.meta);
     return {
       changes: res.meta?.changes ?? 0,
       lastInsertRowid: res.meta?.last_row_id,
@@ -208,10 +245,11 @@ export class D1Adapter implements DatabaseSession {
 
   async exec(sql: string): Promise<void> {
     await this.d1.exec(sql);
+    this.captureMeta(undefined, 1);
   }
 
   async transaction<T>(fn: (tx: DatabaseSession) => Promise<T>): Promise<T> {
-    const session = new D1TransactionSession(this.d1);
+    const session = new D1TransactionSession(this.d1, (meta, estimate) => this.captureMeta(meta, estimate));
     try {
       const result = await fn(session);
       await session.commit();

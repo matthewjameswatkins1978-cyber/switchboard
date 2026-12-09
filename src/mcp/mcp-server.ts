@@ -127,10 +127,19 @@ export function createSwitchboardMcpServer(
     {
       limit: z.number().int().min(1).max(32).optional(),
       offset: z.number().int().min(0).optional(),
+      since_sequence: z.number().int().min(0).optional()
+        .describe('Incremental watermark (exclusive delivery sequence): no COUNT, no OFFSET, bounded page'),
+      since_cursor: z.string().optional()
+        .describe('Incremental watermark as the opaque cursor returned by sync; decoded server-side'),
     },
     { readOnlyHint: true },
     async (params) => {
-      const inbox = await service.getInbox(principal, params);
+      const inbox = await service.getInbox(principal, {
+        limit: params.limit,
+        offset: params.offset,
+        sinceSequence: params.since_sequence,
+        sinceCursor: params.since_cursor,
+      });
       return auditedResult('get_inbox', inbox);
     }
   );
@@ -220,6 +229,42 @@ export function createSwitchboardMcpServer(
       });
       return {
         content: [{ type: 'text', text: JSON.stringify(updated, null, 2) }],
+      };
+    }
+  );
+
+  // 9b/9c. SWB-CLOCK-IN-001: clock_in / clock_out. Enrolled is NOT ready —
+  // an identity announces real availability with clock_in (returns receiving
+  // + assignable) and withdraws only availability with clock_out, which
+  // preserves credentials, grants and mailbox contents and reports the
+  // unacked-delivery count so the agent can drain before going quiet.
+  server.tool(
+    'clock_in',
+    {
+      receiving: z
+        .boolean()
+        .optional()
+        .describe(
+          'Declare whether this identity has an established receive route (default true). A client that has NOT established a receive route must pass false; the server independently requires a live read-scoped credential for assignability.'
+        ),
+    },
+    async (params) => {
+      const result = await service.clockIn(principal, { receiving: params.receiving });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+      };
+    }
+  );
+
+  server.tool(
+    'clock_out',
+    {
+      note: z.string().max(512).optional().describe('Optional reason recorded on the status trail'),
+    },
+    async (params) => {
+      const result = await service.clockOut(principal, params.note);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
       };
     }
   );
