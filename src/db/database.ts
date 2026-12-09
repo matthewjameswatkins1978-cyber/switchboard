@@ -11,4 +11,16 @@ export interface DatabaseSession {
   transaction<T>(fn: (tx: DatabaseSession) => Promise<T>): Promise<T>;
   exec(sql: string): Promise<void>;
   close?(): Promise<void> | void;
+  /**
+   * Cost the store itself reported for statements this session already ran.
+   * D1 exposes rows_read/rows_written; in-memory SQLite does not, so a caller
+   * must label its own estimate instead of assuming zero cost. Taking the value
+   * (rather than reading it) keeps a delta chargeable exactly once.
+   */
+  takeQueryMetrics?(): QueryMetrics;
+}
+
+export interface QueryMetrics {
+  rowsRead?: number;
+  rowsWritten?: number;
 }
