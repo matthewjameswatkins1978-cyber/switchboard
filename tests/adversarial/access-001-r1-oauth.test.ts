@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { applyCurrentD1Schema } from '../support/migrations.js';
 import { AuthService } from '../../src/auth/auth-service.js';
 import { D1Adapter } from '../../src/db/d1-adapter.js';
 
@@ -63,16 +64,7 @@ beforeAll(async () => {
     '--outdir', temporary], { stdio: 'pipe' });
   runtime = new Miniflare(runtimeOptions());
   const d1 = await runtime.getD1Database('DB');
-  // Apply every migration in order, exactly like production D1.
-  const migrationFiles = ['0001_initial_schema.sql', '0002_work_records.sql', '0003_work_event_receipts.sql',
-    '0004_work_episodes.sql', '0005_suspended_state.sql', '0006_access_grants.sql',
-    '0007_enrolment_election.sql'];
-  for (const file of migrationFiles) {
-    const migration = readFileSync(join('src/db/migrations', file), 'utf8');
-    const statements = migration.split('\n').filter((line) => !line.trimStart().startsWith('--'))
-      .join('\n').split(';').map((sql) => sql.trim()).filter(Boolean);
-    await d1.batch(statements.map((sql) => d1.prepare(sql)));
-  }
+  await applyCurrentD1Schema(d1);
   const db = new D1Adapter(d1);
   const auth = new AuthService(db);
   await auth.registerEndpoint('fictional-workshop', 'lucy-chat', 'Lucy');
