@@ -82,6 +82,40 @@ function assertStatusTransition(current: string | null, next: string): void {
   if (err) throw new SwitchboardError(err.code, err.message);
 }
 
+/**
+ * Map one joined delivery row to the wire envelope.
+ *
+ * SWB-ECON-SERVER-001: extracted so the watermark path and the legacy offset
+ * path cannot drift apart — both must return exactly the same envelope for the
+ * same row, only the selection strategy differs.
+ */
+function toEnvelope(r: any): MessageEnvelope {
+  let payload: unknown = null;
+  try {
+    payload = JSON.parse(r.payload);
+  } catch {
+    payload = r.payload;
+  }
+  return {
+    id: r.id,
+    senderId: r.sender_id,
+    projectId: r.project_id,
+    recipientType: r.recipient_type,
+    recipientId: r.recipient_id,
+    kind: r.kind,
+    subject: r.subject,
+    payload,
+    priority: r.priority,
+    threadId: r.thread_id,
+    replyToId: r.reply_to_id,
+    evidenceRefs: r.evidence_refs ? JSON.parse(r.evidence_refs) : null,
+    serverCreatedAt: r.created_at,
+    deliverySequence: r.sequence,
+    deliveryStatus: r.status,
+    acknowledgedAt: r.acknowledged_at,
+  };
+}
+
 export class SwitchboardService {
   private db: DatabaseSession;
   private metrics: MetricsCollector;
@@ -743,11 +777,66 @@ export class SwitchboardService {
    */
   async getInbox(
     principal: AuthPrincipal,
-    options?: { limit?: number; offset?: number }
-  ): Promise<{ deliveries: MessageEnvelope[]; total: number }> {
+    options?: { limit?: number; offset?: number; sinceSequence?: number; sinceCursor?: string }
+  ): Promise<{
+    deliveries: MessageEnvelope[];
+    total: number | null;
+    hasMore?: boolean;
+    nextSince?: number;
+    nextCursor?: string;
+  }> {
     requireOp(principal, 'getInbox');
     const limit = Math.min(options?.limit ?? MAX_BATCH_MESSAGES, MAX_BATCH_MESSAGES);
     const offset = options?.offset ?? 0;
+
+    // SWB-ECON-SERVER-001: bounded incremental pull for routine polling.
+    //
+    // A watermark read is constant-cost: no COUNT and no OFFSET, one bounded
+    // range walk over idx_deliveries_recipient_seq, and only the rows actually
+    // returned are touched. `limit + 1` is fetched so `hasMore` is proven
+    // rather than inferred from a full page.
+    //
+    // `since_cursor` is the same opaque token `sync` returns, decoded with the
+    // existing decodeCursor (which also tolerates a numeric string), so clients
+    // that already persist a cursor need no change. An explicit integer
+    // `sinceSequence` wins when both are supplied.
+    const watermark = typeof options?.sinceSequence === 'number' && Number.isFinite(options.sinceSequence)
+      ? Math.max(0, Math.trunc(options.sinceSequence))
+      : (options?.sinceCursor !== undefined ? Math.max(0, Math.trunc(this.decodeCursor(options.sinceCursor))) : null);
+
+    if (watermark !== null) {
+      const page = await this.db.query<any>(
+        `SELECT
+           m.id, m.sender_id, m.project_id, m.recipient_type, m.recipient_id,
+           m.kind, m.subject, m.payload, m.priority, m.thread_id, m.reply_to_id,
+           m.evidence_refs, m.created_at,
+           d.sequence, d.status, d.acknowledged_at
+         FROM message_deliveries d
+         JOIN messages m ON d.project_id = m.project_id AND d.sender_id = m.sender_id AND d.message_id = m.id
+         WHERE d.project_id = ? AND d.recipient_id = ? AND d.status != 'ACKNOWLEDGED' AND d.sequence > ?
+         ORDER BY d.sequence ASC
+         LIMIT ?`,
+        [principal.projectId, principal.endpointId, watermark, limit + 1]
+      );
+
+      const hasMore = page.length > limit;
+      const bounded = hasMore ? page.slice(0, limit) : page;
+      const deliveries = bounded.map(toEnvelope);
+      // Last-seen, never max-sequence: a bounded page must not advance the
+      // caller past rows it did not receive. An empty page leaves the
+      // watermark exactly where the caller put it.
+      const nextSince = deliveries.length > 0
+        ? Number(bounded[bounded.length - 1].sequence)
+        : watermark;
+
+      return {
+        deliveries,
+        total: null,
+        hasMore,
+        nextSince,
+        nextCursor: this.encodeCursor(nextSince),
+      };
+    }
 
     const totalRow = await this.db.queryFirst<{ cnt: number }>(
       `SELECT COUNT(*) as cnt FROM message_deliveries
@@ -769,32 +858,7 @@ export class SwitchboardService {
       [principal.projectId, principal.endpointId, limit, offset]
     );
 
-    const deliveries: MessageEnvelope[] = rows.map((r) => {
-      let payload: unknown = null;
-      try {
-        payload = JSON.parse(r.payload);
-      } catch {
-        payload = r.payload;
-      }
-      return {
-        id: r.id,
-        senderId: r.sender_id,
-        projectId: r.project_id,
-        recipientType: r.recipient_type,
-        recipientId: r.recipient_id,
-        kind: r.kind,
-        subject: r.subject,
-        payload,
-        priority: r.priority,
-        threadId: r.thread_id,
-        replyToId: r.reply_to_id,
-        evidenceRefs: r.evidence_refs ? JSON.parse(r.evidence_refs) : null,
-        serverCreatedAt: r.created_at,
-        deliverySequence: r.sequence,
-        deliveryStatus: r.status,
-        acknowledgedAt: r.acknowledged_at,
-      };
-    });
+    const deliveries: MessageEnvelope[] = rows.map(toEnvelope);
 
     return {
       deliveries,

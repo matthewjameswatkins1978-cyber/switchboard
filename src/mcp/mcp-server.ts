@@ -127,10 +127,19 @@ export function createSwitchboardMcpServer(
     {
       limit: z.number().int().min(1).max(32).optional(),
       offset: z.number().int().min(0).optional(),
+      since_sequence: z.number().int().min(0).optional()
+        .describe('Incremental watermark (exclusive delivery sequence): no COUNT, no OFFSET, bounded page'),
+      since_cursor: z.string().optional()
+        .describe('Incremental watermark as the opaque cursor returned by sync; decoded server-side'),
     },
     { readOnlyHint: true },
     async (params) => {
-      const inbox = await service.getInbox(principal, params);
+      const inbox = await service.getInbox(principal, {
+        limit: params.limit,
+        offset: params.offset,
+        sinceSequence: params.since_sequence,
+        sinceCursor: params.since_cursor,
+      });
       return auditedResult('get_inbox', inbox);
     }
   );
