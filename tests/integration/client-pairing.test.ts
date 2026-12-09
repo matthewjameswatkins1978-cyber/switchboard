@@ -1,8 +1,7 @@
 /**
  * SWB-RECOVERY-FINAL-001 — independent client integration evidence.
  *
- * Drives Pi 2's consolidated wire client (pi-bits @ 135ce15, the SWB-ECON-001
- * client branch head) against the REAL local server of this consolidated
+ * Drives the explicitly selected Pi client checkout and commit against the REAL local server of this consolidated
  * candidate: startServer() boots the actual app — HTTP socket on 127.0.0.1,
  * Bearer auth, MCP Streamable HTTP /mcp route — with an in-memory SQLite
  * database and synthetic data. No hosted call, no external service; loopback
@@ -14,14 +13,17 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pathToFileURL } from 'node:url';
+import { dirname, resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { startServer } from '../../src/server/node-server.js';
 import { BudgetManager } from '../../src/operations/budget.js';
 
-const CLIENT_MODULE = pathToFileURL(
-  process.env.SWB_CLIENT_MODULE ??
-    'D:/Projects/pi-bits-final/switchboard-pi/src/client.mjs'
-).href;
-
+// Optional cross-repository qualification: ordinary CI has no Pi checkout.
+// Explicitly supply a clean checkout and its exact commit; never silently
+// test an unrelated local revision or a machine-specific path.
+const modulePath = process.env.SWB_CLIENT_MODULE;
+const expectedSha = process.env.SWB_CLIENT_SHA;
+const pairingSuite = modulePath || expectedSha ? describe : describe.skip;
 const PROJECT = 'proj-pair';
 const SENDER = 'pair-sender';
 const RECEIVER = 'pair-receiver';
@@ -37,7 +39,19 @@ let client: any;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let senderClient: any;
 
+pairingSuite('Pi client against the real local server (explicit revision)', () => {
 beforeAll(async () => {
+  if (!modulePath || !expectedSha || !/^[0-9a-f]{40}$/i.test(expectedSha)) {
+    throw new Error('Set SWB_CLIENT_MODULE and SWB_CLIENT_SHA (full commit hash)');
+  }
+  const absolute = resolve(modulePath);
+  const git = (...args: string[]) => execFileSync('git', ['-C', dirname(absolute), ...args], { encoding: 'utf8' }).trim();
+  const actualSha = git('rev-parse', 'HEAD');
+  if (actualSha !== expectedSha || git('status', '--porcelain')) {
+    throw new Error('Pi checkout must be clean at the exact requested SHA: ' + expectedSha + '; observed ' + actualSha);
+  }
+  console.log('MEASURE clientSHA=' + actualSha);
+  const CLIENT_MODULE = pathToFileURL(absolute).href;
   boot = await startServer({
     port: 0,
     host: '127.0.0.1',
@@ -77,10 +91,9 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(async () => {
-  await new Promise<void>((resolve) => boot.server.close(() => resolve()));
+  if (boot) await new Promise<void>((resolve) => boot.server.close(() => resolve()));
 });
 
-describe('Pi 2 consolidated client (135ce15) against the real local server', () => {
   it('negotiates tools and finds the full expected set', async () => {
     const tools = await client.listTools();
     expect(tools.ok).toBe(true);

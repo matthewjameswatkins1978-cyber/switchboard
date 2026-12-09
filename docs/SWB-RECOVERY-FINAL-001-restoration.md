@@ -5,9 +5,9 @@ that touches a hosted service requires Matthew's explicit authorisation. This
 document exists so that authorisation is the only thing standing between the
 verified candidate and a bounded, reversible restoration.
 
-Candidate: `swb/rc-20261209-consolidated` @ `82fb2ff`
-(merge of PR #20 `30c7829` + PR #21 `88456e2` onto release base `3ef68d5`).
-Full suite 53 files / 370 passed / 3 skipped / 0 failed; `tsc --noEmit` clean.
+Original qualification baseline: `swb/rc-20261209-consolidated` @ `82fb2ff` (370 local tests passed).
+The release SHA must be recorded in issue #19 after Lucy's integrated regression
+run and Terrorbats acceptance. Do not deploy the historical baseline by mistake.
 
 ---
 
@@ -30,7 +30,9 @@ known-good release:
 
 ## 2. Pre-flight (authorised operator, ~5 minutes)
 
-1. Confirm the candidate SHA on origin: `82fb2ff` on `swb/rc-20261209-consolidated`.
+1. Verify the exact accepted server and client SHAs in issue #19 against origin,
+   with clean CI and final Terrorbats receipt. Record the previous Worker version,
+   routes and schedules; take the authorised backup before any migration.
 2. Confirm staging D1 `switchboard-staging` (`3411d8e3-9348-4a29-8e43-19b33fa59464`)
    is reachable and note current `usage_accounting` row count (baseline for rollback).
 3. Confirm KV `OAUTH_KV` (`793a7d725bfd450fb445c568af15541a`) untouched by this
@@ -45,9 +47,10 @@ known-good release:
 
 - Deploy the candidate **to staging only**
   (`https://switchboard-staging.matthewjameswatkins1978.workers.dev`).
-- Cost limit: the deploy itself plus **at most 50 synthetic poll requests**
-  (~100 D1 rows read, ~60 rows written — fractions of a cent at free-tier
-  rates; nothing beyond the free tier is authorised by this procedure).
+- Cost limit: at most **50 synthetic poll requests** plus explicitly bounded
+  preflight/health checks. Local SQL counts are not hosted billing measurements.
+  Record account-wide usage and available headroom before and after; stop if
+  either cost or error counters increase unexpectedly. No paid usage authorised.
 - Monitoring: after deploy, one `/health` GET, one authenticated synthetic
   `get_inbox` watermark read against a test endpoint, one `get_report` read.
   Success = 200/valid JSON, `windowStartAt` = current UTC day,
@@ -55,15 +58,17 @@ known-good release:
 - **Stop conditions (any one halts the canary and triggers rollback):**
   - `/health` not 200 within 60 s of deploy;
   - any 500 on the three synthetic calls;
-  - `usage_accounting` row count growing by more than 1 per poll;
+  - unexpected D1 rows-read/written, Worker request or KV-list growth against
+    the agreed per-canary ceiling; do not use accounting-table row count as a
+    substitute for billed operation counts;
   - any D1 error mentioning a missing column (would indicate 0008 did not
     apply AND `ensureUsageDayWindow` failed — unexpected; see §5).
 
-**Promotion:** staging observed stable for one full UTC-day rollover
-(a cron tick is sufficient; the scheduled handler runs the same bounded
-housekeeping profile the qualification test exercised) → production deploy.
-Production gets the same three-call check. No data migration runs on
-production beyond the additive 0008.
+**Promotion:** after the bounded staging canary, keep other clients and cron
+off until Matthew explicitly approves the next step. Reconcile the canary
+with actual Cloudflare counters. A separately approved sustained observation
+must cross a UTC-day rollover; a cron tick by itself is not proof. Restore
+routing/schedules only as authorised. No automatic production promotion.
 
 ## 4. Rollback
 
@@ -77,7 +82,7 @@ production beyond the additive 0008.
   windows. The old code reads them with its 30-day lens; counters may
   under-report until the next window. This is the documented under-report,
   never an over-throttle.
-- **Client compatibility:** Pi 2's client at `135ce15`/merged `#22` tolerates
+- **Client compatibility:** The qualified client (record its exact SHA in #19) tolerates
   both old and new response shapes (`advice` absent = keep own cadence;
   `total: null` handled). Rollback does not require a client change.
 
@@ -88,7 +93,7 @@ The following could not be verified locally and remain explicitly outstanding:
 1. **Remote D1 `rows_read` metadata** — whether production D1 reports
    `meta.rows_read` per statement (local wrangler reports only `meta.duration`).
    If it does not, the governor runs in labelled-estimate mode, which is
-   correct but less precise. One authorised read-only synthetic call settles it.
+   correct but less precise. Inspect actual statement metadata and account analytics during the authorised canary; do not equate a single application response with billing proof.
 2. **Real cron activation** — the scheduled handler is verified by test and by
    the qualification drain, but the hosted schedules API was 401 during the
    hold; activation state must be confirmed at restoration time.
