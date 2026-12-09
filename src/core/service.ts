@@ -193,40 +193,29 @@ export class SwitchboardService {
    * plain numeric string (the legacy tolerance), and nothing else.
    */
   decodeCursorStrict(cursorStr?: string): number | null {
-    if (typeof cursorStr !== 'string' || cursorStr.trim() === '') return null;
-    const toSeq = (value: unknown): number | null => {
-      const num = Number(value);
-      return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : null;
-    };
+    if (typeof cursorStr !== 'string' || cursorStr === '') return null;
+    const valid = (value: unknown): value is number =>
+      typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+    // Legacy callers may pass a decimal sequence; never coerce booleans,
+    // null, fractional values, scientific notation or whitespace to zero.
+    if (/^\d+$/.test(cursorStr)) {
+      const sequence = Number(cursorStr);
+      return valid(sequence) ? sequence : null;
+    }
     try {
       const json = typeof Buffer !== 'undefined'
         ? Buffer.from(cursorStr, 'base64').toString('utf8')
         : atob(cursorStr);
-      return toSeq((JSON.parse(json) as { seq?: unknown }).seq);
+      const parsed = JSON.parse(json) as { seq?: unknown; v?: unknown } | null;
+      if (parsed?.v !== 1 || !valid(parsed.seq)) return null;
+      return this.encodeCursor(parsed.seq) === cursorStr ? parsed.seq : null;
     } catch {
-      return toSeq(cursorStr);
+      return null;
     }
   }
 
   decodeCursor(cursorStr?: string): number {
-    if (!cursorStr) return 0;
-    try {
-      let json = '';
-      if (typeof Buffer !== 'undefined') {
-        json = Buffer.from(cursorStr, 'base64').toString('utf8');
-      } else {
-        json = atob(cursorStr);
-      }
-      const parsed = JSON.parse(json);
-      if (typeof parsed.seq === 'number' && Number.isFinite(parsed.seq)) {
-        return parsed.seq;
-      }
-      return 0;
-    } catch {
-      // If client passed a raw number string
-      const num = Number(cursorStr);
-      return Number.isFinite(num) ? num : 0;
-    }
+    return this.decodeCursorStrict(cursorStr) ?? 0;
   }
 
   /**
@@ -500,6 +489,10 @@ export class SwitchboardService {
     const start = Date.now();
     try {
       const validated = SyncRequestSchema.parse(request);
+      const fromSeq = validated.sinceCursor === undefined ? 0 : this.decodeCursorStrict(validated.sinceCursor);
+      if (fromSeq === null) {
+        throw new SwitchboardError('INVALID_INPUT', 'sinceCursor is not a cursor this server issued');
+      }
       const budgetReport = await BudgetManager.getInstance().getReport(this.db, principal.projectId);
 
       const result = await this.db.transaction(async (tx) => {
@@ -653,7 +646,6 @@ export class SwitchboardService {
         // 4. Retrieve inbound messages (read scope; a credential without it
         // completes the sync with an empty inbox and a synthetic error)
         const canRead = hasScope(principal, 'read');
-        const fromSeq = this.decodeCursor(validated.sinceCursor);
         const limit = Math.min(validated.limit ?? MAX_BATCH_MESSAGES, MAX_BATCH_MESSAGES);
 
         // Monotonic sequence query
@@ -683,7 +675,7 @@ export class SwitchboardService {
             ])
           : [];
 
-        const hasMore = rows.length > limit;
+        let hasMore = rows.length > limit;
         const pageRows = rows.slice(0, limit);
 
         let maxSeqSeen = fromSeq;
@@ -729,7 +721,8 @@ export class SwitchboardService {
 
           const envBytes = new TextEncoder().encode(JSON.stringify(envelope)).length;
           if (aggregateBytes + envBytes > MAX_AGGREGATE_BATCH_BYTES && inboundMessages.length > 0) {
-            // Aggregate byte ceiling reached
+            // More rows remain even when the SQL page was shorter than limit.
+            hasMore = true;
             break;
           }
 
@@ -848,19 +841,20 @@ export class SwitchboardService {
     advice?: { recommendedNextPollMs: number };
   }> {
     requireOp(principal, 'getInbox');
-    const limit = Math.min(options?.limit ?? MAX_BATCH_MESSAGES, MAX_BATCH_MESSAGES);
+    const limit = options?.limit ?? MAX_BATCH_MESSAGES;
     const offset = options?.offset ?? 0;
-
-    // A supplied cursor this server did not issue must not decode to sequence 0:
-    // that silently re-reads the whole mailbox, the exact cost this path removes.
-    // An explicit integer watermark is trusted as given.
-    if (options?.sinceSequence === undefined && options?.sinceCursor !== undefined) {
-      if (this.decodeCursorStrict(options.sinceCursor) === null) {
-        throw new SwitchboardError(
-          'INVALID_INPUT',
-          'since_cursor is not a cursor this server issued; pass since_sequence, a cursor returned by sync/get_inbox, or neither for the legacy limit/offset read'
-        );
-      }
+    const validInteger = (n: number) => Number.isSafeInteger(n) && n >= 0;
+    if (!validInteger(limit) || limit < 1 || limit > MAX_BATCH_MESSAGES ||
+        !validInteger(offset) ||
+        (options?.sinceSequence !== undefined && !validInteger(options.sinceSequence))) {
+      throw new SwitchboardError('INVALID_INPUT', 'limit, offset or since_sequence is outside the allowed integer range');
+    }
+    // An explicit valid integer wins. A malformed supplied watermark must
+    // never silently select the expensive legacy full-mailbox read.
+    const watermark = options?.sinceSequence ??
+      (options?.sinceCursor === undefined ? null : this.decodeCursorStrict(options.sinceCursor));
+    if (options?.sinceSequence === undefined && options?.sinceCursor !== undefined && watermark === null) {
+      throw new SwitchboardError('INVALID_INPUT', 'since_cursor is not a cursor this server issued');
     }
 
     // SWB-ECON-SERVER-001: bounded incremental pull for routine polling.
@@ -874,10 +868,6 @@ export class SwitchboardService {
     // existing decodeCursor (which also tolerates a numeric string), so clients
     // that already persist a cursor need no change. An explicit integer
     // `sinceSequence` wins when both are supplied.
-    const watermark = typeof options?.sinceSequence === 'number' && Number.isFinite(options.sinceSequence)
-      ? Math.max(0, Math.trunc(options.sinceSequence))
-      : (options?.sinceCursor !== undefined ? Math.max(0, Math.trunc(this.decodeCursor(options.sinceCursor))) : null);
-
     if (watermark !== null) {
       const page = await this.db.query<any>(
         `SELECT

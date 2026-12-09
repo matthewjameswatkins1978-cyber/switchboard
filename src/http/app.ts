@@ -230,13 +230,16 @@ export function createSwitchboardApp(deps: AppDependencies) {
 
   app.get('/api/v1/inbox', async (c) => {
     const principal = await requirePrincipal(c);
-    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : undefined;
-    const offset = c.req.query('offset') ? Number(c.req.query('offset')) : undefined;
+    const limitRaw = c.req.query('limit');
+    const limit = limitRaw === undefined ? undefined : /^\d+$/.test(limitRaw) ? Number(limitRaw) : NaN;
+    const offsetRaw = c.req.query('offset');
+    const offset = offsetRaw === undefined ? undefined : /^\d+$/.test(offsetRaw) ? Number(offsetRaw) : NaN;
     // SWB-ECON-SERVER-001: optional watermark. `since_cursor` is the opaque
     // token `sync` returns; `since_sequence` is the same watermark as an
     // integer. Either switches the read to the bounded incremental path; neither
     // changes the legacy limit/offset/total behaviour.
-    const sinceSequence = c.req.query('since_sequence') ? Number(c.req.query('since_sequence')) : undefined;
+    const sinceSequenceRaw = c.req.query('since_sequence');
+    const sinceSequence = sinceSequenceRaw === undefined ? undefined : /^\d+$/.test(sinceSequenceRaw) ? Number(sinceSequenceRaw) : NaN;
     const sinceCursor = c.req.query('since_cursor') ?? undefined;
     const inbox = await svc.getInbox(principal, { limit, offset, sinceSequence, sinceCursor });
     return c.json(inbox);

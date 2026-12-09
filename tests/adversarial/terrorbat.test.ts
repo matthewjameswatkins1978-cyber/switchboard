@@ -460,11 +460,12 @@ describe('Terrorbat Adversarial Qualification Campaign', () => {
   it('Campaign 8: Malformed cursors and boundary recovery', async () => {
     const principalB = await authService.authenticate(`Bearer ${tokenB}`);
 
-    // Passing garbage or corrupted base64 string as cursor does not throw 500
-    const syncGarbage = await service.sync(principalB, { sinceCursor: 'not-a-valid-cursor-garbage!@#$' });
-    expect(syncGarbage.inboundMessages).toBeDefined();
-
-    const syncInvalidBase64 = await service.sync(principalB, { sinceCursor: 'eyJzZXEiOiAic3RyaW5nIn0=' });
-    expect(syncInvalidBase64.inboundMessages).toBeDefined();
+    // Corrupted cursor input must fail explicitly rather than replay from zero.
+    for (const cursor of ['not-a-valid-cursor-garbage!@#$', 'eyJzZXEiOiAic3RyaW5nIn0=']) {
+      await expect(service.sync(principalB, { sinceCursor: cursor }))
+        .rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    }
+    const recovered = await service.sync(principalB, { sinceCursor: service.encodeCursor(0) });
+    expect(recovered.inboundMessages).toBeDefined();
   });
 });

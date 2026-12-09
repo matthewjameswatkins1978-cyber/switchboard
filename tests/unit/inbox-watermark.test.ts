@@ -20,6 +20,7 @@ import { SqliteAdapter } from '../../src/db/sqlite-adapter.js';
 import { initializeSchema } from '../../src/db/schema.js';
 import { AuthService } from '../../src/auth/auth-service.js';
 import { SwitchboardService } from '../../src/core/service.js';
+import { createSwitchboardApp } from '../../src/http/app.js';
 import type { AuthPrincipal } from '../../src/core/types.js';
 
 const PROJECT = 'proj-econ';
@@ -161,6 +162,53 @@ describe('SWB-ECON-SERVER-001 inbox read cost', () => {
     // An explicit integer wins when both are supplied.
     const both = await service.getInbox(principal, { limit: 2, sinceSequence: 4, sinceCursor: service.encodeCursor(0) });
     expect(both.deliveries.map((d) => d.deliverySequence)).toEqual([5, 6]);
+  });
+
+  it('rejects malformed watermarks and page limits before issuing any mailbox query', async () => {
+    await seedDeliveries(db, 10);
+    const malformed = [
+      { sinceSequence: NaN }, { sinceSequence: -1 }, { sinceSequence: 1.5 },
+      { sinceSequence: Number.MAX_SAFE_INTEGER + 1 }, { limit: -1 }, { limit: 0 }, { limit: 33 },
+      { offset: -1 }, { sinceCursor: ' ' }, { sinceCursor: '1e3' },
+      { sinceCursor: Buffer.from(JSON.stringify({ seq: null, v: 1 })).toString('base64') },
+      { sinceCursor: Buffer.from(JSON.stringify({ seq: '5', v: 1 })).toString('base64') },
+      { sinceCursor: Buffer.from(JSON.stringify({ seq: 5, v: 2 })).toString('base64') },
+    ];
+    for (const options of malformed) {
+      recorder.sql.length = 0;
+      await expect(service.getInbox(principal, options)).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+      expect(recorder.sql).toEqual([]);
+    }
+    await expect(service.getInbox(principal, { sinceSequence: 5, sinceCursor: 'foreign' }))
+      .resolves.toMatchObject({ nextSince: 10, total: null });
+  });
+
+  it('rejects malformed HTTP query parameters instead of switching to legacy reads', async () => {
+    const app = createSwitchboardApp({ authService: new AuthService(db), service });
+    const headers = { Authorization: 'Bearer receiver-token-econ-000000001' };
+    await seedDeliveries(db, 10);
+    for (const query of ['since_sequence=', 'since_sequence=garbage', 'since_sequence=-1', 'since_sequence=1.5', 'limit=-1', 'limit=0', 'offset=-1']) {
+      recorder.sql.length = 0;
+      const response = await app.request('/api/v1/inbox?' + query, { headers });
+      expect(response.status, query).toBe(400);
+      expect(recorder.sql).toEqual([]);
+    }
+    const valid = await app.request('/api/v1/inbox?since_sequence=0&limit=4', { headers });
+    expect(valid.status).toBe(200);
+    expect(await valid.json()).toMatchObject({ nextSince: 4, total: null, hasMore: true });
+  });
+
+  it('reports hasMore if sync truncates a short SQL page by aggregate bytes', async () => {
+    await seedDeliveries(db, 12);
+    await db.execute('UPDATE messages SET payload = ?', [JSON.stringify({ text: 'x'.repeat(30_000) })]);
+    const first = await service.sync(principal, { limit: 32 });
+    expect(first.inboundMessages.length).toBeGreaterThan(0);
+    expect(first.inboundMessages.length).toBeLessThan(12);
+    expect(first.hasMore).toBe(true);
+    const second = await service.sync(principal, { limit: 32, sinceCursor: first.cursor });
+    expect([...first.inboundMessages, ...second.inboundMessages].map(m => m.deliverySequence))
+      .toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+    expect(second.hasMore).toBe(false);
   });
 
   it('legacy operator path is unchanged: totals and offsets still work', async () => {
