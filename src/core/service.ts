@@ -14,6 +14,8 @@ import type {
   BoardSummary,
   ExportData,
   DeliveryStatus,
+  ClockInResult,
+  ClockOutResult,
   SyncItemError,
   BackupRecord,
 } from './types.js';
@@ -1167,7 +1169,7 @@ export class SwitchboardService {
   async listEndpoints(principal: AuthPrincipal): Promise<EndpointStatusRecord[]> {
     requireOp(principal, 'listEndpoints');
     const rows = await this.db.query<any>(
-      `SELECT e.id as endpoint_id, e.project_id, s.state, s.description,
+      `SELECT e.id as endpoint_id, e.project_id, e.role, s.state, s.description,
               s.revision, s.last_heartbeat_at, s.updated_at, s.updated_by
        FROM endpoints e
        LEFT JOIN endpoint_status s ON e.id = s.endpoint_id AND e.project_id = s.project_id
@@ -1180,10 +1182,13 @@ export class SwitchboardService {
     return rows.map((r) => {
       const lastHb = r.last_heartbeat_at ?? r.updated_at ?? 0;
       const stale = isPresenceStale(lastHb, now);
+      const state = stale && r.state !== 'offline' ? 'stale' : r.state ?? 'available';
       return {
         endpointId: r.endpoint_id,
         projectId: r.project_id,
-        state: stale && r.state !== 'offline' ? 'stale' : r.state ?? 'available',
+        role: r.role,
+        assignable: r.role === 'agent' && state === 'available' && !stale,
+        state,
         description: r.description ?? null,
         revision: r.revision ?? 1,
         lastHeartbeatAt: lastHb,
@@ -1279,6 +1284,58 @@ export class SwitchboardService {
     });
 
     return await this.getStatus(principal, principal.endpointId);
+  }
+
+  /**
+   * SWB-CLOCK-IN-001: clock-in establishes real availability. Enrolled or
+   * connected is NOT ready — the identity announces itself available here
+   * (or via the piggybacked statusUpdate the client runtime already sends)
+   * and only then becomes assignable to dispatchers and peers. Reuses the
+   * standard status path so lifecycle guards apply: a suspended or retired
+   * identity cannot clock in, and a clock-out from any presence state lands
+   * on 'offline' without touching credentials, grants or mailbox contents.
+   */
+  async clockIn(principal: AuthPrincipal): Promise<ClockInResult> {
+    requireOp(principal, 'clockIn');
+    const status = await this.updateStatus(principal, {
+      state: 'available',
+      description: 'Clocked in',
+    });
+    return {
+      endpointId: principal.endpointId,
+      projectId: principal.projectId,
+      state: status.state,
+      receiving: principal.scopes.includes('read'),
+      assignable: principal.role === 'agent' && status.state === 'available' && !status.isStale,
+      clockedInAt: Date.now(),
+    };
+  }
+
+  /**
+   * SWB-CLOCK-IN-001: clock-out withdraws availability only. Credentials,
+   * access grants and durable work are preserved — no expiry, no revocation.
+   * Returns the unacked-delivery count so the agent can drain its mailbox
+   * before going quiet; deliveries continue to accumulate for a clocked-out
+   * identity and are received on its next clock-in.
+   */
+  async clockOut(principal: AuthPrincipal, note?: string): Promise<ClockOutResult> {
+    requireOp(principal, 'clockOut');
+    const status = await this.updateStatus(principal, {
+      state: 'offline',
+      description: note ? `Clocked out: ${note}` : 'Clocked out',
+    });
+    const unacked = await this.db.queryFirst<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM message_deliveries
+       WHERE project_id = ? AND recipient_id = ? AND status != 'ACKNOWLEDGED'`,
+      [principal.projectId, principal.endpointId]
+    );
+    return {
+      endpointId: principal.endpointId,
+      projectId: principal.projectId,
+      state: status.state,
+      unackedDeliveries: unacked?.cnt ?? 0,
+      clockedOutAt: Date.now(),
+    };
   }
 
   /**

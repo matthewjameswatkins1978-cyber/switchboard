@@ -17,6 +17,8 @@ import type {
   Priority,
   RecipientType,
   EndpointState,
+  ClockInResult,
+  ClockOutResult,
 } from '../core/types.js';
 import { resolvePlugConfig, type PlugConfig, type ResolvedPlugConfig } from './config.js';
 
@@ -300,6 +302,29 @@ export class SwitchboardPlug {
 
     this.client.acknowledgeMessage(options.messageId, senderId, options.note);
     return { acknowledged: true };
+  }
+
+  /**
+   * SWB-CLOCK-IN-001: announce availability. Enrolled is NOT ready — an
+   * identity is receiving-and-assignable only after clocking in (or the
+   * piggybacked statusUpdate the runtime already sends on sync).
+   */
+  async clockIn(): Promise<ClockInResult> {
+    if (!this.config.hasToken) {
+      throw new Error('Authentication token not configured. Set SWITCHBOARD_TOKEN.');
+    }
+    return await this.client.clockInDirect();
+  }
+
+  /**
+   * SWB-CLOCK-IN-001: withdraw availability only. Credentials, grants and
+   * mailbox contents are preserved; returns the unacked-delivery count.
+   */
+  async clockOut(note?: string): Promise<ClockOutResult> {
+    if (!this.config.hasToken) {
+      throw new Error('Authentication token not configured. Set SWITCHBOARD_TOKEN.');
+    }
+    return await this.client.clockOutDirect(note);
   }
 
   /**

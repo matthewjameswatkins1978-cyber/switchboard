@@ -300,6 +300,23 @@ CREATE TABLE IF NOT EXISTS access_receipts (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (actor_id, request_id)
 );
+
+CREATE TABLE IF NOT EXISTS enrolment_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  endpoint_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  reason TEXT,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied')),
+  request_token_hash TEXT NOT NULL UNIQUE,
+  requested_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  decided_by TEXT,
+  redeemed_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_enrolment_requests_project
+  ON enrolment_requests (project_id, status);
 `;
 
 export async function initializeSchema(db: DatabaseSession): Promise<void> {
@@ -307,6 +324,39 @@ export async function initializeSchema(db: DatabaseSession): Promise<void> {
   await ensureSuspendedState(db);
   await ensureEnrolmentElection(db);
   await ensureUsageDayWindow(db);
+  await ensureEnrolmentRequests(db);
+}
+
+/**
+ * SWB-CLOCK-IN-001: universal self-enrolment requests. The table ships in
+ * SCHEMA_SQL for fresh databases; this on-demand repair upgrades a database
+ * created before 0009. Additive only — never touches existing tables.
+ */
+export async function ensureEnrolmentRequests(db: DatabaseSession): Promise<boolean> {
+  const row = await db.queryFirst<{ name: string | null }>(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'enrolment_requests'`
+  );
+  if (row?.name) return false;
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS enrolment_requests (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       project_id TEXT NOT NULL REFERENCES projects(id),
+       endpoint_id TEXT NOT NULL,
+       name TEXT NOT NULL,
+       reason TEXT,
+       status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied')),
+       request_token_hash TEXT NOT NULL UNIQUE,
+       requested_at INTEGER NOT NULL,
+       decided_at INTEGER,
+       decided_by TEXT,
+       redeemed_at INTEGER
+     )`
+  );
+  await db.execute(
+    `CREATE INDEX IF NOT EXISTS idx_enrolment_requests_project
+       ON enrolment_requests (project_id, status)`
+  );
+  return true;
 }
 
 /**

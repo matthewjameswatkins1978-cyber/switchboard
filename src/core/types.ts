@@ -95,6 +95,43 @@ export interface EndpointStatusRecord {
   updatedAt: number;
   updatedBy: string;
   isStale?: boolean;
+  /**
+   * SWB-CLOCK-IN-001: identity role and computed readiness. Enrolled is NOT
+   * ready: assignable is true only for agent identities whose announced state
+   * is 'available' and whose presence is not stale. Undefined on pre-update
+   * records and import payloads, so old consumers are unaffected.
+   */
+  role?: EndpointRole;
+  assignable?: boolean;
+}
+
+/**
+ * SWB-CLOCK-IN-001: clock-in establishes real availability. Enrolled or
+ * connected is not ready — only an explicit clock-in (or the piggybacked
+ * statusUpdate it replaces) makes an identity assignable. Receiving reports
+ * whether the identity's current grant can read its mailbox.
+ */
+export interface ClockInResult {
+  endpointId: string;
+  projectId: string;
+  state: EndpointState;
+  receiving: boolean;
+  assignable: boolean;
+  clockedInAt: number;
+}
+
+/**
+ * SWB-CLOCK-IN-001: clock-out preserves credentials and durable work. It
+ * only withdraws availability (state 'offline'); tokens, grants and mailbox
+ * contents are untouched, and the unacked-delivery count is returned so the
+ * agent can drain before going quiet. Clocking out never expires anything.
+ */
+export interface ClockOutResult {
+  endpointId: string;
+  projectId: string;
+  state: EndpointState;
+  unackedDeliveries: number;
+  clockedOutAt: number;
 }
 
 export interface SyncRequest {

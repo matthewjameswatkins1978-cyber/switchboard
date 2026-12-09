@@ -125,6 +125,27 @@ export const EnrolEndpointSchema = z.object({
   token: z.string().min(16).max(256),
 });
 
+// SWB-CLOCK-IN-001: universal self-enrolment. An agent with no credential
+// anywhere requests a slot by name; the owner approves; the agent completes
+// enrolment with its single-use request token plus its own client-generated
+// login token.
+export const EnrolRequestSchema = z.object({
+  projectId: z.string().min(1).max(128),
+  endpointId: IdSchema,
+  name: z.string().min(1).max(128),
+  reason: z.string().max(512).optional(),
+});
+
+export const EnrolRedeemSchema = z.object({
+  requestToken: z.string().min(16).max(256),
+  token: z.string().min(16).max(256),
+  name: z.string().min(1).max(128).optional(),
+});
+
+export const ClockOutSchema = z.object({
+  note: z.string().max(512).optional(),
+});
+
 // SWB-ENROL-002: owner enrolment election. Reuses the steward-consent shape
 // because it is the same owner approval action, but it is recorded in its own
 // column and never changes consent_status. No expiry field exists by design:

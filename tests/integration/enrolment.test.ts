@@ -62,7 +62,7 @@ describe('Machine enrolment (SWB-ENROL-001)', () => {
     return request('POST', '/api/v1/enrol', enrollerToken, { id, name, token });
   }
 
-  it('enrolls a new agent identity with fixed read/write scopes and no expiry', async () => {
+  it('enrolls a new agent identity with fixed read/write scopes, no expiry, and offline-until-clock-in', async () => {
     const r = await enrol('pi-host-a-001', 'session-token-a-0123456789abcdef');
     expect(r.status).toBe(201);
     expect(r.body).toEqual({
@@ -81,7 +81,9 @@ describe('Machine enrolment (SWB-ENROL-001)', () => {
     expect(principal.scopes).toEqual(['read', 'write']);
     const desc = await authService.describeCaller('session-token-a-0123456789abcdef');
     expect(desc.expiresAt).toBeNull();
-    expect(desc.state).toBe('available');
+    // SWB-CLOCK-IN-001: enrolled is NOT ready. The identity starts offline
+    // and becomes available only when it clocks in or announces via sync.
+    expect(desc.state).toBe('offline');
 
     // The enrolled identity can use ordinary message operations.
     await authService.registerEndpoint(projectId, 'peer-1', 'Peer', 'agent');
@@ -123,7 +125,7 @@ describe('Machine enrolment (SWB-ENROL-001)', () => {
     expect(matches).toHaveLength(1);
   });
 
-  it('never touches existing endpoints, enforces the pi- namespace, and rejects wrong scopes', async () => {
+  it('never touches existing endpoints, enforces the safe namespace, and rejects wrong scopes', async () => {
     // Pre-existing identity (provisioned by admin, outside enrolment).
     await authService.registerEndpoint(projectId, 'pi-existing', 'Pre-existing', 'agent');
     await authService.issueToken(projectId, 'pi-existing', 'pre-existing-tok-012345678', [
@@ -138,9 +140,18 @@ describe('Machine enrolment (SWB-ENROL-001)', () => {
     const still = await authService.authenticate('pre-existing-tok-012345678');
     expect(still.endpointId).toBe('pi-existing');
 
-    // Namespace: non-pi ids are rejected by the service invariant.
-    const r2 = await enrol('not-pi-namespace', 'some-token-here-0123456789');
-    expect(r2.status).toBe(400);
+    // SWB-CLOCK-IN-001: the pi- reservation is gone — universal joining
+    // accepts any safe, lowercase-start id from any compatible client.
+    const r2 = await enrol('codex-client-1', 'codex-token-0123456789abcd');
+    expect(r2.status).toBe(201);
+    const codex = await authService.authenticate('codex-token-0123456789abcd');
+    expect(codex.endpointId).toBe('codex-client-1');
+    expect(codex.role).toBe('agent');
+    expect(codex.scopes).toEqual(['read', 'write']);
+
+    // Unsafe ids (uppercase start, leading punctuation) are still rejected.
+    const r3 = await enrol('Uppercase-Bad', 'some-token-here-0123456789');
+    expect(r3.status).toBe(400);
 
     // Wrong scope: a plain read/write agent credential cannot enrol.
     await authService.registerEndpoint(projectId, 'plain-agent', 'Plain', 'agent');

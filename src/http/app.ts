@@ -18,6 +18,8 @@ import {
   AccessRevokeSchema,
   StewardConsentSchema,
   EnrolmentElectionSchema,
+  EnrolRequestSchema,
+  EnrolRedeemSchema,
 } from '../core/schema.js';
 import type { AuthPrincipal } from '../core/types.js';
 import { acceptsProtocol, PROTOCOL_HEADER, PROTOCOL_INFO } from '../operations/control.js';
@@ -446,6 +448,93 @@ export function createSwitchboardApp(deps: AppDependencies) {
       parsed.token
     );
     return c.json(result, result.status === 'replayed' ? 200 : 201);
+  });
+
+  // ── SWB-CLOCK-IN-001: universal self-enrolment ─────────────────────────
+  //
+  // Joining from any compatible client without an existing credential:
+  //   1. POST /api/v1/enrol/request   — unauthenticated, named request. The
+  //      request token is returned ONCE; a pending request carries zero
+  //      access. Bounded: per-project pending cap enforced in the service.
+  //   2. GET  /api/v1/enrol/request   — poll with the X-Enrol-Token header.
+  //      Returns the request's decision state; no secrets are re-revealed.
+  //   3. Admin list/decide            — owner approves or denies BY NAME,
+  //      never touching a secret. Decisions are final and never expire.
+  //   4. POST /api/v1/enrol/redeem    — the approved agent completes with its
+  //      request token (single-use proof) plus its own client-generated
+  //      login token. Identity starts offline: enrolled is NOT ready.
+  //
+  // These routes are intentionally reachable without a bearer; the protocol
+  // gate, pause brake and rate limiting still apply, and no message path is
+  // opened by a pending or newly redeemed request until it clocks in.
+  app.post('/api/v1/enrol/request', async (c) => {
+    const body = await c.req.json();
+    const parsed = EnrolRequestSchema.parse(body);
+    const result = await auth.createEnrolmentRequest(parsed);
+    return c.json({ requestId: result.requestId, requestToken: result.requestToken, status: 'pending' }, 201);
+  });
+
+  app.get('/api/v1/enrol/request', async (c) => {
+    const requestToken = c.req.header('X-Enrol-Token');
+    if (!requestToken) {
+      throw new SwitchboardError('UNAUTHORIZED', 'X-Enrol-Token header is required to poll an enrolment request');
+    }
+    const result = await auth.pollEnrolmentRequest(requestToken);
+    return c.json(result);
+  });
+
+  app.get('/api/v1/admin/enrolment-requests', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireAdmin(principal, 'listEnrolmentRequests');
+    const requests = await auth.listEnrolmentRequests(principal.projectId);
+    return c.json({ requests });
+  });
+
+  app.post('/api/v1/admin/enrolment-requests/:id/decide', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireAdmin(principal, 'decideEnrolmentRequest');
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      throw new SwitchboardError('INVALID_INPUT', 'Enrolment request id must be a positive integer');
+    }
+    const body = await c.req.json();
+    const decision = body?.decision;
+    if (decision !== 'approve' && decision !== 'deny') {
+      throw new SwitchboardError('INVALID_INPUT', "decision must be 'approve' or 'deny'");
+    }
+    const result = await auth.decideEnrolmentRequest(principal, id, decision);
+    return c.json(result);
+  });
+
+  app.post('/api/v1/enrol/redeem', async (c) => {
+    const body = await c.req.json();
+    const parsed = EnrolRedeemSchema.parse(body);
+    const result = await auth.redeemEnrolmentRequest(parsed);
+    return c.json(result, 201);
+  });
+
+  // SWB-CLOCK-IN-001: presence is announced, not assumed. Clock-in makes an
+  // enrolled identity receiving-and-assignable; clock-out withdraws ONLY
+  // availability while preserving credentials, grants and mailbox contents.
+  // Both reuse the standard status path, so lifecycle guards (suspended/
+  // retired) apply and every transition is audited like updateStatus.
+  app.post('/api/v1/clock-in', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireOp(principal, 'clockIn');
+    const result = await svc.clockIn(principal);
+    return c.json(result);
+  });
+
+  app.post('/api/v1/clock-out', async (c) => {
+    const principal = await requirePrincipal(c);
+    requireOp(principal, 'clockOut');
+    const body = await c.req.json().catch(() => ({}));
+    const note = body?.note;
+    if (note !== undefined && (typeof note !== 'string' || note.length > 512)) {
+      throw new SwitchboardError('INVALID_INPUT', 'note must be a string of at most 512 characters');
+    }
+    const result = await svc.clockOut(principal, note);
+    return c.json(result);
   });
 
   // Credential rotation: self-service is least-privilege, admin retains full

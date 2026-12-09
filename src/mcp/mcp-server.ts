@@ -233,6 +233,35 @@ export function createSwitchboardMcpServer(
     }
   );
 
+  // 9b/9c. SWB-CLOCK-IN-001: clock_in / clock_out. Enrolled is NOT ready —
+  // an identity announces real availability with clock_in (returns receiving
+  // + assignable) and withdraws only availability with clock_out, which
+  // preserves credentials, grants and mailbox contents and reports the
+  // unacked-delivery count so the agent can drain before going quiet.
+  server.tool(
+    'clock_in',
+    {},
+    async () => {
+      const result = await service.clockIn(principal);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+      };
+    }
+  );
+
+  server.tool(
+    'clock_out',
+    {
+      note: z.string().max(512).optional().describe('Optional reason recorded on the status trail'),
+    },
+    async (params) => {
+      const result = await service.clockOut(principal, params.note);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+      };
+    }
+  );
+
   // 10. get_board
   server.tool('get_board', {}, async () => {
     const board = await service.getBoard(principal);
