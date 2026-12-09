@@ -141,9 +141,21 @@ suite('real Worker (workerd) + real D1 runtime lifecycle verification', () => {
       }
 
       // Apply only the withheld migration; everything else is current.
+      // ALPHA-002: 0005 is applied last here (out of historical order) and its
+      // rebuild recreates endpoint_status in the pre-receiving shape, so the
+      // repair procedure must also re-apply the additive 0010 migration that
+      // depends on the rebuilt table. In a real migration run 0005 < 0010 and
+      // no repair is needed; this records the out-of-order path explicitly.
       wrangler(['d1', 'execute', 'switchboard-db', '--local', '--file=' + suspended, '--yes']);
+      const afterDdl0 = endpointStatusDdl();
+      expect(afterDdl0.includes("'suspended'")).toBe(true);
+      if (!afterDdl0.includes('receiving')) {
+        const receiving = files.find(file => /0010_presence_receiving\.sql$/.test(file));
+        if (receiving) wrangler(['d1', 'execute', 'switchboard-db', '--local', '--file=' + receiving, '--yes']);
+      }
       const afterDdl = endpointStatusDdl();
       expect(afterDdl.includes("'suspended'")).toBe(true);
+      expect(afterDdl.includes('receiving')).toBe(true);
 
       worker = await startWorker();
       try {
