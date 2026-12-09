@@ -489,7 +489,9 @@ export class SwitchboardService {
     const start = Date.now();
     try {
       const validated = SyncRequestSchema.parse(request);
-      const fromSeq = validated.sinceCursor === undefined ? 0 : this.decodeCursorStrict(validated.sinceCursor);
+      // Empty string is the documented explicit reset used by SwitchboardClient.
+      const fromSeq = validated.sinceCursor === undefined || validated.sinceCursor === ''
+        ? 0 : this.decodeCursorStrict(validated.sinceCursor);
       if (fromSeq === null) {
         throw new SwitchboardError('INVALID_INPUT', 'sinceCursor is not a cursor this server issued');
       }
