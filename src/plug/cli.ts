@@ -206,6 +206,65 @@ export async function runCli(args: string[] = process.argv.slice(2)): Promise<vo
       break;
     }
 
+    case 'resolve': {
+      const target = args[1];
+      if (!target || target.startsWith('-')) {
+        console.error('Usage: sb resolve <endpoint-id-or-name> [--project <id>] [--harness <h>] [--freshness-ms <n>]');
+        process.exit(1);
+      }
+      try {
+        const freshness = getArg('--freshness-ms');
+        const result = await plug.resolveTarget({
+          // Exact ids and friendly names both resolve; selector tries id
+          // match first via endpointId, then name — pass both spellings.
+          endpointId: target,
+          projectId: getArg('--project'),
+          harness: getArg('--harness'),
+          freshnessBoundMs: freshness ? parseInt(freshness, 10) : undefined,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        if (!result.ok) process.exit(1);
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
+    case 'dispatch': {
+      const intention = getArg('--intention');
+      const to = getArg('--to');
+      if (!intention || !to) {
+        console.error('Usage: sb dispatch --intention <message|assign|continue|stop-work> --to <endpoint-or-name> --id <message-id> [--job-id <id>] [--attempt <n>] [--digest <sha256>] [--reply-to <id>] [--work-id <id>] [--subject "<s>"] [--payload "<json>"]');
+        process.exit(1);
+      }
+      let payload: unknown = undefined;
+      const payloadStr = getArg('--payload');
+      if (payloadStr !== undefined) {
+        try { payload = JSON.parse(payloadStr); } catch { payload = payloadStr; }
+      }
+      try {
+        const result = await plug.dispatchIntention({
+          intention: intention as 'message' | 'assign' | 'continue' | 'stop-work',
+          endpointId: to,
+          id: getArg('--id'),
+          subject: getArg('--subject'),
+          payload,
+          jobId: getArg('--job-id') ?? null,
+          attemptId: getArg('--attempt') ?? null,
+          evidenceDigest: getArg('--digest') ?? null,
+          replyToId: getArg('--reply-to') ?? null,
+          workId: getArg('--work-id') ?? null,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        if (result.stage === 'refused') process.exit(1);
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
     case 'daemon': {
       const stopAfterStr = getArg('--stop-after');
       const stopAfterMs = stopAfterStr ? parseInt(stopAfterStr, 10) * 1000 : undefined;
@@ -299,6 +358,8 @@ Commands:
   inbox [--unread] [--limit N] Query durable local inbox
   read <id>                    Read message body and mark as read
   send --to <recipient>        Send addressed message
+  resolve <target>             Resolve endpoint/name to a verified handle (front-of-house)
+  dispatch --intention <i>     Dispatch by intention (message|assign|continue|stop-work)
   reply --reply-to <id>        Reply to message with thread correlation
   ack --message-id <id>        Acknowledge delivery
   sync                         Run immediate sync cycle

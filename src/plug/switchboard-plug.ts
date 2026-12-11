@@ -21,6 +21,14 @@ import type {
   ClockOutResult,
 } from '../core/types.js';
 import { resolvePlugConfig, type PlugConfig, type ResolvedPlugConfig } from './config.js';
+import {
+  dispatchReceipt,
+  intentionToEnvelope,
+  resolveTarget as resolveFrontTarget,
+  type DispatchReceipt,
+  type Intention,
+  type Resolution,
+} from '../front-of-house.js';
 
 export interface CompactMessageHeader {
   id: string;
@@ -378,6 +386,113 @@ export class SwitchboardPlug {
       throw new Error('Authentication token not configured. Set SWITCHBOARD_TOKEN.');
     }
     return await this.client.getBoardDirect();
+  }
+
+  /**
+   * SWB-FRONT-001: resolve a target name/id against the live board into a
+   * verified handle (or an actionable refusal). Never guesses. A single
+   * target string is tried as an exact id first, then as a friendly name.
+   */
+  async resolveTarget(query: {
+    endpointId?: string;
+    name?: string;
+    projectId?: string;
+    harness?: string;
+    freshnessBoundMs?: number;
+  }): Promise<Resolution> {
+    const records = await this.listEndpoints();
+    const snapshots = records.map((e) => ({
+      endpointId: e.endpointId,
+      projectId: e.projectId,
+      state: e.state,
+      receiving: e.receiving,
+      assignable: e.assignable,
+      lastHeartbeatAt: e.lastHeartbeatAt,
+      isStale: e.isStale,
+    }));
+    const first = resolveFrontTarget({ ...query, nowMs: Date.now() }, snapshots);
+    if (first.ok || first.code !== 'SWB.FRONT.NOT_FOUND' || !query.endpointId || query.name) return first;
+    return resolveFrontTarget({ ...query, endpointId: undefined, name: query.endpointId, nowMs: Date.now() }, snapshots);
+  }
+
+  /**
+   * SWB-FRONT-001: dispatch by intention. Resolves the target, maps the
+   * intention onto its typed envelope, and sends immediately; the returned
+   * receipt claims only the evidenced stage (`stored` needs the server
+   * receipt — a locally queued message is reported as refused, not stored).
+   */
+  async dispatchIntention(req: {
+    intention: Intention;
+    endpointId?: string;
+    name?: string;
+    id?: string;
+    subject?: string;
+    payload?: unknown;
+    jobId?: string | null;
+    attemptId?: string | number | null;
+    evidenceDigest?: string | null;
+    replyToId?: string | null;
+    workId?: string | null;
+  }): Promise<DispatchReceipt & { stored?: StoredReceipt; workStop?: { workId: string } }> {
+    const messageId = req.id ?? this.client.generateMessageId('front');
+    const resolution = await this.resolveTarget({ endpointId: req.endpointId, name: req.name });
+    if (!resolution.ok) {
+      return {
+        stage: 'refused',
+        target: { endpointId: req.endpointId ?? req.name ?? 'unresolved', projectId: this.config.projectId },
+        messageId,
+        jobId: req.jobId ?? null,
+        attempt: null,
+        failureCode: resolution.code,
+        nextAction: resolution.nextAction,
+        doctorRef: null,
+      };
+    }
+    const handle = resolution.handle;
+    const mapped = intentionToEnvelope({
+      intention: req.intention,
+      handle,
+      messageId,
+      subject: req.subject,
+      payload: req.payload,
+      jobId: req.jobId ?? null,
+      attemptId: req.attemptId ?? null,
+      evidenceDigest: req.evidenceDigest ?? null,
+      replyToId: req.replyToId ?? null,
+      workId: req.workId ?? null,
+    });
+    if (!mapped.ok) {
+      return dispatchReceipt({ stage: 'refused', handle, messageId, jobId: req.jobId ?? null, failureCode: mapped.code, nextAction: mapped.nextAction });
+    }
+    try {
+      const { receipt } = await this.sendMessage({
+        to: mapped.envelope.recipientId,
+        subject: mapped.envelope.subject,
+        payload: mapped.envelope.payload,
+        kind: mapped.envelope.kind,
+        replyToId: mapped.envelope.replyToId,
+        id: mapped.envelope.id,
+        immediate: true,
+      });
+      if (!receipt) {
+        return dispatchReceipt({
+          stage: 'refused', handle, messageId, jobId: req.jobId ?? null,
+          failureCode: 'SWB.FRONT.NO_CREDENTIAL',
+          nextAction: 'no credential configured; a locally queued message is not a stored dispatch — configure SWITCHBOARD_TOKEN',
+        });
+      }
+      return {
+        ...dispatchReceipt({ stage: 'stored', handle, messageId, jobId: req.jobId ?? null }),
+        stored: receipt,
+        ...(mapped.workStop ? { workStop: mapped.workStop } : {}),
+      };
+    } catch (err) {
+      return dispatchReceipt({
+        stage: 'refused', handle, messageId, jobId: req.jobId ?? null,
+        failureCode: 'SWB.FRONT.SEND_FAILED',
+        nextAction: (err as Error).message,
+      });
+    }
   }
 
   /**
