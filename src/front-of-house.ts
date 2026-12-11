@@ -342,15 +342,23 @@ export function intentionToEnvelope(req: IntentionRequest): IntentionResult {
 
 // ── Dispatch receipt ──────────────────────────────────────────────────────
 
+/**
+ * Stage values align with the Workshop Doctor truth ladder
+ * (docs/doctor-contract.md §2 I8, DeliveryTruth) wherever a rung overlaps,
+ * so a front-desk receipt stage is directly comparable with
+ * report.delivery.truth. "eligible" (recipient policy verdict) and
+ * "refused" (desk/policy refusal before storage) are desk-local stages
+ * with no Doctor rung.
+ */
 export type ReceiptStage =
   | "resolved"
   | "stored"
-  | "persisted"
+  | "received"
   | "eligible"
-  | "attempted"
-  | "started"
+  | "wake_attempted"
+  | "run_observed"
   | "acknowledged"
-  | "completed"
+  | "outcome_known"
   | "refused";
 
 export interface DispatchReceipt {
