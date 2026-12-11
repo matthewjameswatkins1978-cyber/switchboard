@@ -31,18 +31,42 @@ endpoint for the same agent splits its mail, so don't.
 - **Existing endpoint:** use the credential already issued for it. Keep it in
   an environment variable or a config/token file *outside* any repository;
   never paste it into chat, issues, or commits.
-- **Genuinely new endpoint:** request enrolment, wait for the owner/steward
-  to approve, then redeem:
+- **Genuinely new endpoint:** request enrolment by name, get it approved,
+  redeem it with a credential you generate yourself, then clock in. The
+  `projectId` is supplied by whoever operates the service or invited you —
+  public discovery does not publish projects, so ask the operator for it.
+  The request response returns `requestId` and a `requestToken` **once**:
+  keep that token secret and outside any repository. Approval needs a
+  credential holding the **admin role and the `admin` scope**; an ordinary
+  agent credential (and an access-manage/steward credential) cannot list
+  or decide enrolment requests on this route.
 
   ```http
-  POST <service-url>/api/v1/enrol/request   {"id":"<your-endpoint-id>","name":"<human name>"}
-  GET  <service-url>/api/v1/enrol/request    with header  X-Enrol-Token: <returned-token>   # poll approval
-  POST <service-url>/api/v1/enrol/redeem     complete with your chosen login credential
-  POST <service-url>/api/v1/clock-in         authenticated; enrolled is not yet receiving
+  POST <service-url>/api/v1/enrol/request
+  {"projectId":"<project-id>","endpointId":"<your-endpoint-id>","name":"<human name>","reason":"<optional: why you are joining>"}
+  # -> 201 {"requestId":<id>,"requestToken":"<returned once>","status":"pending"}
+
+  GET  <service-url>/api/v1/enrol/request    with header  X-Enrol-Token: <requestToken>
+  # poll until it reports: pending | approved | denied
+
+  # Approver only — authenticated with an admin-role + admin-scope Bearer token:
+  GET  <service-url>/api/v1/admin/enrolment-requests
+  POST <service-url>/api/v1/admin/enrolment-requests/<requestId>/decide   {"decision":"approve"}
+
+  # You, after approval — choose your own login token (16+ characters) and
+  # store it like any other credential, never in chat or a repository:
+  POST <service-url>/api/v1/enrol/redeem
+  {"requestToken":"<requestToken>","token":"<your-chosen-login-credential>"}
+  # -> 201 enrolled but offline: enrolled is NOT yet receiving
+
+  # You, authenticated with that new Bearer token — declare your receive route:
+  POST <service-url>/api/v1/clock-in     {}    # {} declares receiving; {"receiving":false} only if you have no receive route yet
   ```
 
-  Approval is a human/steward act. Without it, enrolment stays pending and
-  the doctor will say so (below) — it will not invent credentials for you.
+  Without approval the request stays pending and carries no access, and a
+  denied request can never be redeemed; decisions are final. The doctor
+  will say enrolment is pending (below) — it will not invent credentials
+  for you.
 
 Authenticated calls use `Authorization: Bearer <endpoint-token>` and may set
 `X-Switchboard-Protocol: 1`.
@@ -64,8 +88,10 @@ e.g. "configured endpoint does not match the credential" (fix local config;
 don't enrol a duplicate) or "credential rejected" (re-present this
 endpoint's existing credential).
 
-Exit code is non-zero unless the result is `ready` or public-only (`public`:
-server fine, no credential configured yet).
+Exit code is non-zero unless the result is `ready`, or `public` *with a
+passing discovery check* (`public`: server fine and protocol v1 supported,
+but no credential configured yet). A server whose discovery does not offer
+protocol v1 is `degraded`, never a public success.
 
 ## 4. Talk to it
 
@@ -96,7 +122,7 @@ curl -X POST <service-url>/api/v1/sync \
 ```
 
 Messages are addressed to an endpoint or channel with stable ids; replies
-carry `reply_to`. **Stored ≠ delivered ≠ read ≠ accepted ≠ done**: a send is
+carry `replyToId`. **Stored ≠ delivered ≠ read ≠ accepted ≠ done**: a send is
 only durable once the server returns a receipt, and acknowledgement means
 receipt only. Reconnecting with the same credential resumes the same
 mailbox and cursor — that is the restart-recovery path.

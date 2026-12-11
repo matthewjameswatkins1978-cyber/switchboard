@@ -312,10 +312,12 @@ export async function runDoctor(opts: {
     return { status: 'unreachable', baseUrl, checks, nextActions, checkedAt: Date.now() };
   }
 
+  let discoveryOk = false;
   try {
     const disc = await probe('/api/v1/discovery', false);
     const supported: unknown[] = Array.isArray(disc.body?.protocol?.supported) ? disc.body.protocol.supported : [];
     if (disc.status === 200 && supported.includes(1)) {
+      discoveryOk = true;
       checks.push({ name: 'discovery', status: 'pass', detail: `protocol v1 supported; MCP at ${disc.body?.connection?.mcp?.streamableHttp ?? '/mcp'}` });
     } else {
       const action = 'Server discovery does not offer protocol v1. Point the client at a current Switchboard service; do not downgrade the shared contract.';
@@ -333,7 +335,9 @@ export async function runDoctor(opts: {
     checks.push({ name: 'identity', status: 'skip', detail: 'no credential configured', nextAction: action });
     checks.push({ name: 'readiness', status: 'skip', detail: 'no credential configured' });
     note(action);
-    return { status: 'public', baseUrl, checks, nextActions, checkedAt: Date.now() };
+    // SWB-PLUG-001 R1: public success requires a supported discovery result;
+    // an incompatible server is degraded, never a false-success public.
+    return { status: discoveryOk ? 'public' : 'degraded', baseUrl, checks, nextActions, checkedAt: Date.now() };
   }
 
   let identity: DoctorReport['identity'];

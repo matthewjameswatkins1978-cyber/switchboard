@@ -34,6 +34,9 @@ export interface AppDependencies {
   rateLimitMaxPerMinute?: number;
   paused?: boolean;
   readiness?: () => Promise<boolean>;
+  // SWB-PLUG-001 R1: only runtimes that mount the legacy SSE MCP handler
+  // (Node self-hosted) may advertise it; the Worker mounts only /mcp.
+  legacySseRoutes?: boolean;
 }
 
 export function createSwitchboardApp(deps: AppDependencies) {
@@ -144,7 +147,9 @@ export function createSwitchboardApp(deps: AppDependencies) {
           redeem: 'POST /api/v1/enrol/redeem',
           clockIn: 'POST /api/v1/clock-in',
         },
-        mcp: { streamableHttp: '/mcp', sse: '/mcp/sse', messages: '/mcp/messages' },
+        mcp: deps.legacySseRoutes
+          ? { streamableHttp: '/mcp', sse: '/mcp/sse', messages: '/mcp/messages' }
+          : { streamableHttp: '/mcp' },
         http: '/api/v1',
         authentication: 'Authorization: Bearer <endpoint-token>',
         protocolHeader: PROTOCOL_HEADER,
