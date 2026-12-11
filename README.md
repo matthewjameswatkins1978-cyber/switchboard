@@ -14,6 +14,8 @@
   <a href="#whats-next">Roadmap</a>
 </p>
 
+<p align="center"><strong>New here?</strong> <a href="CONNECT.md">Connect to Switchboard</a> — find the service, enrol or reconnect, and run the read-only <code>sb doctor</code> self-check.</p>
+
 ---
 
 ## Why we built it
