@@ -88,8 +88,10 @@ Hard rules:
 ## 3. Dispatch receipt
 
 One compact receipt per dispatch, using the Doctor contract's truth ladder
-(`configured → resolved → stored → received → wake attempted → run observed
-→ acknowledged → outcome`). A lower rung never implies a higher one — in
+machine values (`configured → resolved → stored → received → wake_attempted
+→ run_observed → acknowledged → outcome_known`), so a receipt `stage` is
+directly comparable with `report.delivery.truth`; `eligible` and `refused`
+are desk-local stages with no Doctor rung. A lower rung never implies a higher one — in
 Doctor fault terms: `SWB.TRUTH.STORED_NOT_RECEIVED`,
 `RECEIVED_NOT_WOKEN`, `WOKEN_NOT_OBSERVED`, `NO_ACK`.
 
@@ -111,7 +113,7 @@ Failure codes: recipient-policy reasons are reused verbatim
 are namespaced `SWB.FRONT.*` (§1) and append-only. `doctorRef` links to a
 Doctor fault code when a repair/diagnosis path exists. Unsupported
 activation returns `stage: "stored"` plus the manual-sync instruction —
-never a fabricated `started`.
+never a fabricated `run_observed`.
 
 ## 4. Surfaces
 
