@@ -12,6 +12,7 @@ import { createClientStorage, MemoryClientStorage } from '../../src/client/switc
 import { SwitchboardPlug } from '../../src/plug/switchboard-plug.js';
 import { createPlugMcpServer } from '../../src/plug/mcp-server.js';
 import {
+  antigravityDoctorAdapter,
   getAntigravityCapabilities,
   handlePreInvocation,
   handleSessionStart,
@@ -362,6 +363,9 @@ describe('SWB-ANTIGRAVITY-001: local-first Doctor diagnosis and safe reversible 
     });
 
     expect(diag.localOnly).toBe(true);
+    expect(diag.localReady).toBe(true);
+    expect(diag.authenticatedReady).toBe(false);
+    expect(diag.status).not.toBe('ready');
     expect(diag.faults.map((f) => f.code)).toContain('SWB.LOCAL.LEGACY_CONFLICT');
     expect(diag.faults.map((f) => f.code)).toContain('SWB.OWN.LOCK_STALE');
     expect(diag.repairs).toHaveLength(0);
@@ -466,5 +470,12 @@ describe('SWB-ANTIGRAVITY-001: local-first Doctor diagnosis and safe reversible 
     expect(names).toContain('sb_select_agent');
     expect(names).toContain('sb_dispatch');
     expect(names).toContain('sb_doctor');
+  });
+
+  it('exposes doctor-adapter.v1 metadata without network or mutation', () => {
+    const caps = antigravityDoctorAdapter.capabilities();
+    expect(caps.mutates).toBe(false);
+    expect(caps.needsNetwork).toBe(false);
+    expect(caps.stages).toEqual(['local', 'ownership', 'activation']);
   });
 });

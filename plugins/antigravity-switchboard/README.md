@@ -11,9 +11,12 @@ npm ci
 npm run build
 ```
 
-2. Link or copy this plugin directory into Antigravity's global plugins root (`~/.gemini/config/plugins/switchboard-antigravity`), or register its path in `~/.gemini/config/plugins.json`.
+2. Copy this plugin directory into Antigravity's global plugins root (`~/.gemini/config/plugins/switchboard-antigravity`) — note that Antigravity's plugin scanner on Windows skips directory junctions — and record the repository path in `scripts/.repo-root` (or set `SWITCHBOARD_HOME` in your environment):
 
-   Note: `mcp_config.json` and `hooks.json` resolve `../../bin/sb-mcp.js` and `../../bin/sb-ag-hook.js` relative to the plugin directory. If you copy the plugin outside the repository instead of symlinking/junctioning it, update those two paths to point to your built `bin/sb-mcp.js` and `bin/sb-ag-hook.js`.
+```powershell
+Copy-Item -Path plugins/antigravity-switchboard -Destination "$env:USERPROFILE\.gemini\config\plugins\switchboard-antigravity" -Recurse -Force
+(Get-Location).Path | Set-Content "$env:USERPROFILE\.gemini\config\plugins\switchboard-antigravity\scripts\.repo-root" -NoNewline
+```
 
 3. Configure an isolated or authorized endpoint credential outside the repository (`~/.switchboard/config.json` or `SWITCHBOARD_TOKEN` + `SWITCHBOARD_URL` + `SWITCHBOARD_ENDPOINT_ID`):
 

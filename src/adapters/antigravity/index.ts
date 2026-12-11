@@ -13,6 +13,7 @@ export {
 export { runHookCli } from './hook-cli.js';
 export {
   runAntigravityDoctor,
+  antigravityDoctorAdapter,
   type AntigravityDoctorReport,
   type AntigravityDoctorOptions,
   type AntigravityDoctorCheck,

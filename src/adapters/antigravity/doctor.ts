@@ -72,6 +72,8 @@ export interface AntigravityDoctorReport {
   doctorVersion: string;
   checkedAt: number;
   localOnly: boolean;
+  localReady: boolean;
+  authenticatedReady: boolean;
   status: DoctorStatus;
   target: {
     kind: 'host';
@@ -451,8 +453,10 @@ export async function runAntigravityDoctor(
 
   // 8. Remote network checks (unless localOnly)
   let clientReport: ClientDoctorReport | null = null;
-  let overallStatus: DoctorStatus = resolved.hasToken ? 'ready' : 'public';
+  let overallStatus: DoctorStatus = resolved.hasToken ? 'unauthenticated' : 'public';
   let identity: AntigravityDoctorReport['identity'] = null;
+  const localReady = !faults.some((f) => f.severity === 'blocker');
+  let authenticatedReady = false;
 
   if (!localOnly) {
     clientReport = await runDoctor({
@@ -586,14 +590,20 @@ export async function runAntigravityDoctor(
       };
     }
 
+    const endpointMatchCheck = clientReport.checks.find((c) => c.name === 'endpoint-match');
+    authenticatedReady =
+      overallStatus === 'ready' &&
+      identity !== null &&
+      endpointMatchCheck?.status === 'pass';
+
     for (const na of clientReport.nextActions) {
       if (!nextActions.includes(na)) nextActions.push(na);
     }
   } else {
-    notes.push('localOnly=true: remote Switchboard probes skipped');
-    if (faults.some((f) => f.severity === 'blocker')) {
-      overallStatus = 'degraded';
-    }
+    // Local checks alone never prove authenticated connection readiness (doctor-contract I8).
+    overallStatus = resolved.hasToken ? 'degraded' : 'unauthenticated';
+    authenticatedReady = false;
+    notes.push('localOnly=true: local checks only; authenticated connection readiness not verified');
   }
 
   for (const f of faults) {
@@ -607,6 +617,8 @@ export async function runAntigravityDoctor(
     doctorVersion: '1.0.0',
     checkedAt: nowMs,
     localOnly,
+    localReady,
+    authenticatedReady,
     status: overallStatus,
     target: {
       kind: 'host',
@@ -628,3 +640,46 @@ export async function runAntigravityDoctor(
     notes,
   };
 }
+
+/**
+ * Shared `doctor-adapter.v1` interface (docs/doctor-contract.md §8) so the
+ * Workshop Doctor runner can probe Antigravity host state without duplicating
+ * Switchboard transport checks.
+ */
+export const antigravityDoctorAdapter = {
+  id: 'antigravity-host',
+  version: '1.0.0',
+  kinds: ['host'] as const,
+  capabilities() {
+    return {
+      stages: ['local', 'ownership', 'activation'] as DoctorStage[],
+      repairs: ['clear-dead-lock', 'disable-legacy-workshop-board', 'fix-config-endpoint'],
+      mutates: false,
+      needsNetwork: false,
+    };
+  },
+  async probe(
+    target: { id: string; local?: { configPath?: string; statePath?: string; lockPath?: string } },
+    ctx: { nowMs: number; isPidAlive?: (pid: number) => boolean; readFile?: (p: string) => string | null }
+  ): Promise<AntigravityDoctorCheck[]> {
+    const report = await runAntigravityDoctor({
+      endpointId: target.id,
+      configPath: target.local?.configPath,
+      statePath: target.local?.statePath,
+      lockPath: target.local?.lockPath,
+      localOnly: true,
+      repair: false,
+      nowMs: ctx.nowMs,
+      isPidAlive: ctx.isPidAlive,
+      readFile: ctx.readFile,
+    });
+    return report.checks;
+  },
+  repairs() {
+    return [
+      { id: 'clear-dead-lock', safety: 'reversible' as const },
+      { id: 'disable-legacy-workshop-board', safety: 'reversible' as const },
+      { id: 'fix-config-endpoint', safety: 'reversible' as const },
+    ];
+  },
+};
