@@ -76,4 +76,33 @@ describe('Switchboard Plug CLI Tests', () => {
     expect(configOutput.tokenSha256).toBeDefined();
     expect(configOutput.tokenSha256.length).toBe(64);
   });
+
+  it('runs clock-in and clock-out against the stubbed transport', async () => {
+    process.env.SWITCHBOARD_TOKEN = 'clock-test-token-0123456789';
+    process.env.SWITCHBOARD_URL = 'https://example.test';
+    const seen: Array<{ path: string; body: unknown }> = [];
+    vi.stubGlobal('fetch', async (url: string | URL, init?: RequestInit) => {
+      const u = new URL(String(url));
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      seen.push({ path: u.pathname, body });
+      const payload = u.pathname === '/api/v1/clock-in'
+        ? { endpointId: 'cli-test-endpoint', projectId: 'workshop', state: 'available', receiving: body.receiving !== false, assignable: body.receiving !== false, clockedInAt: 1 }
+        : { endpointId: 'cli-test-endpoint', projectId: 'workshop', state: 'offline', unackedDeliveries: 3, clockedOutAt: 2 };
+      return new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    try {
+      await runCli(['clock-in']);
+      const inOut = JSON.parse(logs[0]!);
+      expect(inOut).toMatchObject({ receiving: true, assignable: true });
+      expect(seen[0]).toMatchObject({ path: '/api/v1/clock-in', body: {} });
+
+      logs = [];
+      await runCli(['clock-out', '--note', 'done for today']);
+      const outOut = JSON.parse(logs[0]!);
+      expect(outOut).toMatchObject({ state: 'offline', unackedDeliveries: 3 });
+      expect(seen[1]?.path).toBe('/api/v1/clock-out');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
