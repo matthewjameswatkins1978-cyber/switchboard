@@ -42,6 +42,8 @@ export async function startServer(options?: {
   const app = createSwitchboardApp({ authService, service,
     paused: options?.paused ?? isPausedSetting(process.env.SWITCHBOARD_PAUSED),
     readiness: () => checkReadiness(db),
+    // Node mounts the legacy SSE MCP handler (mountMcpRoutes below).
+    legacySseRoutes: true,
   });
   mountMcpRoutes(app, { authService, service });
   mountWebMcpRoutes(app, { authService, service });

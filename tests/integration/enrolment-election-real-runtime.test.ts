@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { AuthService } from '../../src/auth/auth-service.js';
 import { D1Adapter } from '../../src/db/d1-adapter.js';
+import { applyCurrentD1Schema } from '../support/migrations.js';
 
 /**
  * SWB-ENROL-002-R1 — bootstrap repair, verified against REAL workerd + REAL D1.
@@ -140,10 +141,9 @@ beforeAll(async () => {
     '--outdir', temporary], { stdio: 'pipe' });
   runtime = new Miniflare(runtimeOptions());
   d1 = await runtime.getD1Database('DB');
-  for (const file of ['0001_initial_schema.sql', '0006_access_grants.sql', '0007_enrolment_election.sql']) {
-    const sql = readFileSync(join('src/db/migrations', file), 'utf8');
-    await d1.batch(sql.split(';').map(s => s.trim()).filter(Boolean).map(s => d1.prepare(s)));
-  }
+  // SWB-TEST-SCHEMA-001: a fresh current-schema fixture, so it applies every
+  // discovered migration rather than a hand-maintained list that falls behind.
+  await applyCurrentD1Schema(d1);
   db = new D1Adapter(d1);
   const auth = new AuthService(db);
   await auth.createProject(project, 'Fictional Workshop');

@@ -18,7 +18,16 @@ export async function applyCurrentD1Schema<T>(binding: {
     const sql = readFileSync(file, 'utf8');
     // Current migrations contain simple DDL/DML. Fail loudly rather than
     // silently mis-split a future compound trigger.
-    const body = sql.split('\n').filter(line => !line.trimStart().startsWith('--')).join('\n');
+    // Strip -- comments (whole-line and trailing) before splitting on ';':
+    // several migrations carry a semicolon inside an explanatory comment, which
+    // a naive split turns into a bogus statement.
+    const body = sql
+      .split('\n')
+      .map(line => {
+        const cut = line.indexOf('--');
+        return cut >= 0 ? line.slice(0, cut) : line;
+      })
+      .join('\n');
     if (/CREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\b/i.test(body)) throw new Error('Compound migration requires operator runner: ' + file);
     const statements = body.split(';').map(statement => statement.trim()).filter(Boolean);
     if (statements.length) await binding.batch(statements.map(statement => binding.prepare(statement)));

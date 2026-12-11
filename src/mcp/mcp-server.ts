@@ -8,6 +8,13 @@ import { requireAccessManage, requireAdmin, requireOp } from '../core/authorize.
 import { BudgetManager } from '../operations/budget.js';
 import { WorkService } from '../work/work-service.js';
 import { registerWorkTools } from '../work/mcp-tools.js';
+import {
+  dispatchReceipt,
+  intentionToEnvelope,
+  resolveTarget,
+  type TargetHandle,
+  type TargetSnapshot,
+} from '../front-of-house.js';
 
 export function createSwitchboardMcpServer(
   service: SwitchboardService,
@@ -276,6 +283,130 @@ export function createSwitchboardMcpServer(
       content: [{ type: 'text', text: JSON.stringify(board, null, 2) }],
     };
   });
+
+  // 10b/10c. SWB-FRONT-001: front-of-house selector + intention dispatch.
+  // Callers state a target name/id and an intention; resolution and envelope
+  // mapping are the pure front-of-house module's job. Delivery still goes
+  // through the existing gated service.sendMessage — authority, budgets and
+  // recipient policy are unchanged, and a stored receipt proves only stored.
+  const boardSnapshots = async (): Promise<TargetSnapshot[]> => {
+    const board = await service.getBoard(principal);
+    return board.endpoints.map((e) => ({
+      endpointId: e.endpointId,
+      projectId: e.projectId,
+      state: e.state,
+      receiving: e.receiving,
+      assignable: e.assignable,
+      lastHeartbeatAt: e.lastHeartbeatAt,
+      isStale: e.isStale,
+    }));
+  };
+  const refusalReceipt = (handle: TargetHandle | null, messageId: string, failureCode: string, nextAction: string, projectId: string) => ({
+    stage: 'refused' as const,
+    target: handle
+      ? { endpointId: handle.endpointId, projectId: handle.projectId }
+      : { endpointId: 'unresolved', projectId },
+    messageId,
+    jobId: null,
+    attempt: null,
+    failureCode,
+    nextAction,
+    doctorRef: null,
+  });
+
+  server.tool(
+    'resolve_target',
+    {
+      endpoint_id: z.string().optional().describe('Exact endpoint ID to resolve'),
+      name: z.string().optional().describe('Friendly name to resolve (exact, unique match only)'),
+      project_id: z.string().optional().describe('Project scope to resolve within'),
+      freshness_bound_ms: z.number().int().min(1).optional().describe('Max heartbeat age for a wake-capable handle'),
+    },
+    { readOnlyHint: true },
+    async (params) => {
+      const resolution = resolveTarget(
+        {
+          endpointId: params.endpoint_id,
+          name: params.name,
+          projectId: params.project_id,
+          nowMs: Date.now(),
+          freshnessBoundMs: params.freshness_bound_ms,
+        },
+        await boardSnapshots(),
+      );
+      return auditedResult('resolve_target', resolution);
+    },
+  );
+
+  server.tool(
+    'dispatch_intention',
+    {
+      intention: z.enum(['message', 'assign', 'continue', 'stop-work']).describe('What you want to accomplish; the desk chooses the typed envelope'),
+      id: z.string().describe('Stable client idempotency ID for this dispatch'),
+      endpoint_id: z.string().optional().describe('Exact target endpoint ID'),
+      name: z.string().optional().describe('Friendly target name (exact, unique)'),
+      subject: z.string().optional(),
+      payload: z.string().optional().describe('JSON string payload (max 32 KiB)'),
+      job_id: z.string().optional(),
+      attempt_id: z.union([z.string(), z.number()]).optional().describe('Current attempt for continuation'),
+      evidence_digest: z.string().optional().describe('sha256 hex of material evidence (continuation)'),
+      reply_to_id: z.string().optional(),
+      work_id: z.string().optional().describe('Work record for stop-work (record path via request_work_stop)'),
+    },
+    async (params) => {
+      const resolution = resolveTarget(
+        { endpointId: params.endpoint_id, name: params.name, nowMs: Date.now() },
+        await boardSnapshots(),
+      );
+      if (!resolution.ok) {
+        return auditedResult('dispatch_intention', {
+          ...refusalReceipt(null, params.id, resolution.code, resolution.nextAction, principal.projectId),
+          candidates: resolution.candidates,
+          suggestions: resolution.suggestions,
+        });
+      }
+      const handle = resolution.handle;
+      let parsedPayload: unknown = undefined;
+      if (params.payload !== undefined) {
+        try { parsedPayload = JSON.parse(params.payload); } catch { parsedPayload = params.payload; }
+      }
+      const mapped = intentionToEnvelope({
+        intention: params.intention,
+        handle,
+        messageId: params.id,
+        subject: params.subject,
+        payload: parsedPayload,
+        jobId: params.job_id ?? null,
+        attemptId: params.attempt_id ?? null,
+        evidenceDigest: params.evidence_digest ?? null,
+        replyToId: params.reply_to_id ?? null,
+        workId: params.work_id ?? null,
+      });
+      if (!mapped.ok) {
+        return auditedResult('dispatch_intention', refusalReceipt(handle, params.id, mapped.code, mapped.nextAction, principal.projectId));
+      }
+      try {
+        const stored = await service.sendMessage(principal, { ...mapped.envelope, priority: 'normal' });
+        const receipt = dispatchReceipt({
+          stage: 'stored',
+          handle,
+          messageId: params.id,
+          jobId: params.job_id ?? null,
+        });
+        return auditedResult('dispatch_intention', {
+          ...receipt,
+          stored,
+          ...(mapped.workStop
+            ? { workStop: { ...mapped.workStop, via: 'request_work_stop tool (operationId + expectedRevision required); dispatch_intention sent the steer message only' } }
+            : {}),
+        });
+      } catch (err) {
+        const code = err instanceof SwitchboardError ? err.code : 'UNAVAILABLE';
+        const message = err instanceof Error ? err.message : String(err);
+        return auditedResult('dispatch_intention', refusalReceipt(handle, params.id, code, message, principal.projectId));
+      }
+    },
+  );
 
   // 11. get_budget
   server.tool('get_budget', {}, async () => {

@@ -160,6 +160,10 @@ export class D1TransactionSession implements DatabaseSession {
   }
 
   async transaction<T>(fn: (tx: DatabaseSession) => Promise<T>): Promise<T> {
+    // Writes stage in stagedStatements and flush as one batch on commit, while
+    // reads hit committed D1 state. queryFirst overlays exactly three shapes
+    // (delivery MAX(sequence), messages, endpoint_status); every other read is
+    // pre-commit. See DatabaseSession.transaction for the caller contract.
     return await fn(this);
   }
 

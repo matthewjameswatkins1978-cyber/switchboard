@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { AuthService } from '../../src/auth/auth-service.js';
 import { D1Adapter } from '../../src/db/d1-adapter.js';
+import { applyCurrentD1Schema } from '../support/migrations.js';
 
 /**
  * SWB-ENROL-002-ACCEPTANCE — the two outstanding review corrections, proven on
@@ -78,17 +79,6 @@ const binding = (identity: string) => db.queryFirst<{
 const endpointRow = (identity: string) =>
   db.queryFirst<{ id: string }>(`SELECT id FROM endpoints WHERE id = ? AND project_id = ?`, [identity, project]);
 
-/**
- * Split migration SQL into statements, ignoring `--` comments first: 0005 has a
- * semicolon inside a comment, which a naive split turns into a bogus statement.
- */
-const statements = (sql: string) => sql
-  .split('\n')
-  .map(line => { const cut = line.indexOf('--'); return cut >= 0 ? line.slice(0, cut) : line; })
-  .join('\n')
-  .split(';')
-  .map(s => s.trim())
-  .filter(Boolean);
 
 /**
  * Begin a real consent transaction: one registered client, one authorization
@@ -157,11 +147,11 @@ beforeAll(async () => {
   // 0010 is included because assignability surfaces now read
   // endpoint_status.receiving (SWB-TERRORBATS-ALPHA-002): the withdrawal
   // boundary must hold on the schema the candidate release actually ships.
-  for (const file of ['0001_initial_schema.sql', '0005_suspended_state.sql',
-    '0006_access_grants.sql', '0007_enrolment_election.sql', '0010_presence_receiving.sql']) {
-    const sql = readFileSync(join('src/db/migrations', file), 'utf8');
-    await d1.batch(statements(sql).map(s => d1.prepare(s)));
-  }
+  // SWB-TEST-SCHEMA-001: this fixture must hold on the schema the candidate
+  // release actually ships -- suspension state (0005) and endpoint_status.receiving
+  // (0010) are both required by the boundary under test. Applying every
+  // discovered migration keeps those requirements true without a list to maintain.
+  await applyCurrentD1Schema(d1);
   db = new D1Adapter(d1);
   const auth = new AuthService(db);
   await auth.createProject(project, 'Fictional Workshop');
