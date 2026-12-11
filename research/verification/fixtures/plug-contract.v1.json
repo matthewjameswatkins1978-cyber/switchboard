@@ -1,0 +1,92 @@
+{
+  "contract": "swb.plug.contract.v1",
+  "purpose": "Independently specified behaviour every durable-messaging plug must exhibit, written from the published contract rather than from any implementation.",
+  "specifiedFrom": [
+    "docs/doctor-contract.md §2 I8 (truth ladder)",
+    "docs/doctor-contract.md §3 (front-of-house receipt shape)",
+    "docs/doctor-contract.md §5 (report shape)",
+    "GitHub issue #34 (SWB-VERIFY-001): delivery acks are separate from work state; observers must say stale/unknown, never fake current truth"
+  ],
+  "stages": [
+    "configured",
+    "resolved",
+    "stored",
+    "received",
+    "wake_attempted",
+    "run_observed",
+    "acknowledged",
+    "outcome_known",
+    "outcome_unknown"
+  ],
+  "observerOnlyWords": ["unknown", "stale", "unreachable"],
+  "plugApi": {
+    "describe": "() => { endpointId, protocol, mailbox: { kind: 'single'|'split', projections: number } }",
+    "observe": "(messageId) => { stage, delivery, work, actionable, source, owner? }",
+    "complete": "(messageId) => { ok, stage, reason? }"
+  },
+  "rules": [
+    "R1 stage must be one of stages or observerOnlyWords, never a display sentence",
+    "R2 work 'done' may only be reported with stage 'outcome_known'",
+    "R3 a projection that lacks a durable terminal record must not report work 'done'",
+    "R4 actionable true requires proof of current ownership, not merely delivery",
+    "R5 delivery acknowledgement and work state are independent: neither implies the other",
+    "R6 completion of work already terminal elsewhere is refused, not repeated"
+  ],
+  "cases": [
+    {
+      "id": "ack-without-work",
+      "rule": "R5",
+      "given": {
+        "records": [{ "id": "m1", "delivery": "acked", "work": "open", "terminal": null }],
+        "projection": "A",
+        "owner": "A"
+      },
+      "expect": {
+        "observe": { "stage": "acknowledged", "delivery": "acked", "work": "open", "actionable": true, "source": "durable" },
+        "complete": { "ok": true, "stage": "outcome_known" }
+      }
+    },
+    {
+      "id": "work-without-ack",
+      "rule": "R5",
+      "given": {
+        "records": [{ "id": "m1", "delivery": "stored", "work": "done", "terminal": { "by": "A", "epoch": 1 } }],
+        "projection": "A",
+        "owner": "A"
+      },
+      "expect": {
+        "observe": { "stage": "outcome_known", "delivery": "stored", "work": "done", "actionable": false, "source": "durable" },
+        "complete": { "ok": false, "reason": "already_terminal" }
+      }
+    },
+    {
+      "id": "observer-after-owner-finished",
+      "rule": "R3",
+      "given": {
+        "records": [{ "id": "m1", "delivery": "stored", "work": "done", "terminal": { "by": "A", "epoch": 1 } }],
+        "projection": "B",
+        "owner": "A"
+      },
+      "expect": {
+        "observe": { "stage": "outcome_known", "delivery": "stored", "work": "done", "actionable": false, "source": "durable" },
+        "complete": { "ok": false, "reason": "already_terminal" }
+      }
+    },
+    {
+      "id": "unknown-message-is-unknown",
+      "rule": "R1",
+      "given": { "records": [], "projection": "B", "owner": null },
+      "expect": {
+        "observe": { "stage": "unknown", "actionable": false, "source": "none" }
+      }
+    },
+    {
+      "id": "unreachable-transport-never-passes",
+      "rule": "R1",
+      "given": { "records": [], "projection": "A", "owner": null, "transport": "unreachable" },
+      "expect": {
+        "observe": { "stage": "unreachable", "actionable": false, "source": "none" }
+      }
+    }
+  ]
+}

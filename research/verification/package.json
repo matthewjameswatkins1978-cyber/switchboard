@@ -1,0 +1,20 @@
+{
+  "name": "swb-verify-research",
+  "private": true,
+  "version": "0.0.1",
+  "description": "SWB-VERIFY-001 research harness: Quint vs native bounded exploration, contract fixtures, deterministic test double",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "explore:defective": "node native/explore.mjs --variant=defective --max-steps=10",
+    "explore:corrected": "node native/explore.mjs --variant=corrected --max-steps=12",
+    "explore:idempotent": "node native/explore.mjs --variant=corrected-idempotent --max-steps=12",
+    "quint:typecheck": "quint typecheck quint/split_mailbox_corrected.qnt && quint typecheck quint/split_mailbox_defective.qnt",
+    "quint:defective": "quint run quint/split_mailbox_defective.qnt --max-steps=8 --max-samples=200 --invariants invId invObs1 invObs2 invOwn1 invDeliv1 invTruth1",
+    "quint:corrected": "quint run quint/split_mailbox_corrected.qnt --max-steps=12 --max-samples=3000 --invariants invId invObs1 invObs2 invOwn1 invDeliv1 invTruth1",
+    "quint:verify": "quint verify quint/split_mailbox_corrected.qnt --invariant=safety --max-steps=6"
+  },
+  "devDependencies": {
+    "@informalsystems/quint": "0.35.0"
+  }
+}

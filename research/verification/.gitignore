@@ -1,0 +1,4 @@
+# local tool output
+node_modules/
+_apalache-out/
+.itf.json
