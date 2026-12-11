@@ -303,6 +303,31 @@ export async function runCli(args: string[] = process.argv.slice(2)): Promise<vo
       break;
     }
 
+    case 'clock-in': {
+      try {
+        const result = await plug.clockIn({ receiving: !hasFlag('--no-receiving') });
+        console.log(JSON.stringify(result, null, 2));
+        if (!result.receiving) {
+          console.error('Not receiving: clock-in without a receive declaration (or no live read scope). Declare a receive route or check credentials.');
+        }
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
+    case 'clock-out': {
+      try {
+        const result = await plug.clockOut(getArg('--note'));
+        console.log(JSON.stringify(result, null, 2));
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
     case 'daemon': {
       const stopAfterStr = getArg('--stop-after');
       const stopAfterMs = stopAfterStr ? parseInt(stopAfterStr, 10) * 1000 : undefined;
@@ -399,6 +424,8 @@ Commands:
   resolve <target>             Resolve endpoint/name to a verified handle (front-of-house)
   dispatch --intention <i>     Dispatch by intention (message|assign|continue|stop-work)
   enrol --project <id>         Named-request enrolment (then admin approves; sb enrol --resume)
+  clock-in [--no-receiving]    Declare receiving presence (enrolled is not yet receiving)
+  clock-out [--note "<n>"]     Withdraw availability, preserving credentials and mail
   reply --reply-to <id>        Reply to message with thread correlation
   ack --message-id <id>        Acknowledge delivery
   sync                         Run immediate sync cycle
