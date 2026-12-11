@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import {
   SwitchboardClient,
   createClientStorage,
@@ -20,7 +21,7 @@ import type {
   ClockInResult,
   ClockOutResult,
 } from '../core/types.js';
-import { resolvePlugConfig, type PlugConfig, type ResolvedPlugConfig } from './config.js';
+import { resolvePlugConfig, savePlugConfigFile, type PlugConfig, type ResolvedPlugConfig } from './config.js';
 import {
   dispatchReceipt,
   intentionToEnvelope,
@@ -493,6 +494,138 @@ export class SwitchboardPlug {
         nextAction: (err as Error).message,
       });
     }
+  }
+
+  // ── SWB-PLUG-001 P1: named-request enrolment (CONNECT.md flow) ────────
+  // request → poll (bounded) → redeem with a client-generated credential →
+  // store credential in the plug config file (outside any repo) → clock in
+  // → doctor. The credential and request token are never printed or logged;
+  // a pending enrolment persists in the config file so `sb enrol --resume`
+  // completes it without re-requesting.
+
+  private async enrolFetch(path: string, init: { method: string; body?: unknown; enrolToken?: string }): Promise<{ status: number; body: Record<string, unknown> }> {
+    const headers: Record<string, string> = { 'X-Switchboard-Protocol': '1' };
+    if (init.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (init.enrolToken) headers['X-Enrol-Token'] = init.enrolToken;
+    const res = await fetch(`${this.config.baseUrl}${path}`, {
+      method: init.method,
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      signal: AbortSignal.timeout(this.config.timeoutMs),
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return { status: res.status, body };
+  }
+
+  async requestEnrolment(input: { projectId: string; endpointId: string; name: string; reason?: string }): Promise<{ requestId: number; requestToken: string }> {
+    const { status, body } = await this.enrolFetch('/api/v1/enrol/request', { method: 'POST', body: input });
+    if (status !== 201 || typeof body.requestToken !== 'string' || typeof body.requestId !== 'number') {
+      const msg = typeof body.error === 'object' && body.error !== null ? (body.error as Record<string, unknown>).message : undefined;
+      throw new Error(`enrolment request failed (HTTP ${status})${typeof msg === 'string' ? `: ${msg}` : ''}`);
+    }
+    return { requestId: body.requestId, requestToken: body.requestToken };
+  }
+
+  async pollEnrolment(requestToken: string): Promise<Record<string, unknown>> {
+    const { status, body } = await this.enrolFetch('/api/v1/enrol/request', { method: 'GET', enrolToken: requestToken });
+    if (status !== 200) throw new Error(`enrolment poll failed (HTTP ${status})`);
+    return body;
+  }
+
+  private async redeemAndFinish(pending: { requestToken: string; token: string; endpointId: string; projectId: string }): Promise<Record<string, unknown>> {
+    const redeemed = await this.enrolFetch('/api/v1/enrol/redeem', {
+      method: 'POST',
+      body: { requestToken: pending.requestToken, token: pending.token },
+    });
+    if (redeemed.status !== 201) {
+      const msg = typeof redeemed.body.error === 'object' && redeemed.body.error !== null ? (redeemed.body.error as Record<string, unknown>).message : undefined;
+      throw new Error(`enrolment redeem failed (HTTP ${redeemed.status})${typeof msg === 'string' ? `: ${msg}` : ''}`);
+    }
+    const configPath = savePlugConfigFile({
+      token: pending.token,
+      endpointId: pending.endpointId,
+      projectId: pending.projectId,
+      enrolPending: undefined,
+    } as Partial<PlugConfig>);
+    const client = new SwitchboardClient({
+      baseUrl: this.config.baseUrl,
+      token: pending.token,
+      endpointId: pending.endpointId,
+      storage: this.storage,
+      timeoutMs: this.config.timeoutMs,
+    });
+    const clockIn = await client.clockInDirect({});
+    return {
+      status: 'enrolled',
+      endpointId: pending.endpointId,
+      projectId: pending.projectId,
+      configPath,
+      clockIn,
+      // Transport doctor (sb doctor) lands with PR #25; clock-in readback is
+      // this slice's verification until the stack integrates.
+      verifyNext: 'sb doctor',
+    };
+  }
+
+  private async waitForApproval(requestToken: string, waitMs: number): Promise<Record<string, unknown>> {
+    const deadline = Date.now() + Math.max(0, waitMs);
+    for (;;) {
+      const polled = await this.pollEnrolment(requestToken);
+      if (polled.status !== 'pending' || Date.now() >= deadline) return polled;
+      await new Promise((r) => setTimeout(r, Math.min(2_000, deadline - Date.now())));
+    }
+  }
+
+  /**
+   * Start (or resume, when `resume` is set) named-request enrolment.
+   * With `waitMs: 0` this makes one request + one poll; approval normally
+   * needs an admin decision in between, after which `--resume` finishes.
+   */
+  async enrol(input: {
+    projectId?: string;
+    endpointId?: string;
+    name?: string;
+    reason?: string;
+    waitMs?: number;
+    resume?: boolean;
+  }): Promise<Record<string, unknown>> {
+    if (input.resume) {
+      // Read the resolved config file directly: loadPlugConfigFile drops
+      // unknown keys (including enrolPending) by design.
+      let file: Record<string, unknown> = {};
+      try {
+        file = JSON.parse(fs.readFileSync(this.config.configPath, 'utf8')) as Record<string, unknown>;
+      } catch {
+        file = {};
+      }
+      const pending = file.enrolPending as { requestToken: string; token: string; endpointId: string; projectId: string; requestId: number } | undefined;
+      if (!pending?.requestToken || !pending?.token) {
+        throw new Error('no pending enrolment in plug config; run sb enrol --project <id> --endpoint <id> --name "<name>" first');
+      }
+      const polled = await this.waitForApproval(pending.requestToken, input.waitMs ?? 0);
+      if (polled.status !== 'approved') {
+        return { status: String(polled.status ?? 'pending'), requestId: pending.requestId, endpointId: pending.endpointId, projectId: pending.projectId };
+      }
+      return this.redeemAndFinish({ requestToken: pending.requestToken, token: pending.token, endpointId: pending.endpointId, projectId: pending.projectId });
+    }
+    if (!input.projectId || !input.endpointId || !input.name) {
+      throw new Error('enrol requires --project, --endpoint and --name');
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    const { requestId, requestToken } = await this.requestEnrolment({
+      projectId: input.projectId,
+      endpointId: input.endpointId,
+      name: input.name,
+      reason: input.reason,
+    });
+    savePlugConfigFile({
+      enrolPending: { requestToken, token, endpointId: input.endpointId, projectId: input.projectId, requestId, name: input.name },
+    } as unknown as Partial<PlugConfig>);
+    const polled = await this.waitForApproval(requestToken, input.waitMs ?? 0);
+    if (polled.status !== 'approved') {
+      return { status: String(polled.status ?? 'pending'), requestId, endpointId: input.endpointId, projectId: input.projectId, nextAction: 'ask an admin (role admin + admin scope) to approve, then run: sb enrol --resume' };
+    }
+    return this.redeemAndFinish({ requestToken, token, endpointId: input.endpointId, projectId: input.projectId });
   }
 
   /**

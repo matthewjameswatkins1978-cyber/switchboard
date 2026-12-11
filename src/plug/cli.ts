@@ -265,6 +265,28 @@ export async function runCli(args: string[] = process.argv.slice(2)): Promise<vo
       break;
     }
 
+    case 'enrol': {
+      const waitStr = getArg('--wait-seconds');
+      try {
+        const result = await plug.enrol({
+          resume: hasFlag('--resume'),
+          projectId: getArg('--project'),
+          endpointId: getArg('--endpoint'),
+          name: getArg('--name'),
+          reason: getArg('--reason'),
+          waitMs: waitStr ? parseInt(waitStr, 10) * 1000 : 0,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        if (result.status === 'pending') {
+          console.error('Pending: an admin must approve (see CONNECT.md), then run: sb enrol --resume');
+        }
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
     case 'daemon': {
       const stopAfterStr = getArg('--stop-after');
       const stopAfterMs = stopAfterStr ? parseInt(stopAfterStr, 10) * 1000 : undefined;
@@ -360,6 +382,7 @@ Commands:
   send --to <recipient>        Send addressed message
   resolve <target>             Resolve endpoint/name to a verified handle (front-of-house)
   dispatch --intention <i>     Dispatch by intention (message|assign|continue|stop-work)
+  enrol --project <id>         Named-request enrolment (then admin approves; sb enrol --resume)
   reply --reply-to <id>        Reply to message with thread correlation
   ack --message-id <id>        Acknowledge delivery
   sync                         Run immediate sync cycle
