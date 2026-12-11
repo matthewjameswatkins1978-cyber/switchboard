@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "switchboard-antigravity": {
+      "command": "node",
+      "args": [
+        "../../bin/sb-mcp.js"
+      ]
+    }
+  }
+}

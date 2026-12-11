@@ -20,7 +20,7 @@ describe('Switchboard Plug MCP Server Tools', () => {
     mcpServer = createPlugMcpServer(plug);
   });
 
-  it('registers all 12 expected tools with correct schemas', () => {
+  it('registers all 15 expected tools with correct schemas', () => {
     // Inspect registered tools on the server
     const tools = (mcpServer as any)._registeredTools;
     expect(tools).toBeDefined();
@@ -31,11 +31,14 @@ describe('Switchboard Plug MCP Server Tools', () => {
       'sb_board',
       'sb_clock_in',
       'sb_clock_out',
+      'sb_dispatch',
+      'sb_doctor',
       'sb_endpoints',
       'sb_identify',
       'sb_inbox',
       'sb_read_message',
       'sb_reply',
+      'sb_select_agent',
       'sb_send_message',
       'sb_status',
       'sb_sync',

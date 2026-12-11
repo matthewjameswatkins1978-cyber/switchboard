@@ -1,0 +1,18 @@
+{
+  "name": "switchboard-antigravity",
+  "displayName": "Switchboard",
+  "version": "0.1.0",
+  "description": "Connect Antigravity to Switchboard for durable addressed messaging, front-of-house dispatch, checkpoint sync hooks, and connection diagnostics.",
+  "author": {
+    "name": "Biscuit Logic Workshop"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/matthewjameswatkins1978-cyber/switchboard"
+  },
+  "suggestedPrompts": [
+    "Check my Switchboard identity and unread inbox",
+    "Run Switchboard doctor diagnostics on this connection",
+    "Select an agent and dispatch a Switchboard message"
+  ]
+}

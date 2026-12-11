@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { SwitchboardPlug } from './switchboard-plug.js';
+import { runAntigravityDoctor } from '../adapters/antigravity/doctor.js';
 
 export function createPlugMcpServer(plug: SwitchboardPlug): McpServer {
   const server = new McpServer({
@@ -322,6 +323,116 @@ export function createPlugMcpServer(plug: SwitchboardPlug): McpServer {
         const board = await plug.getBoard();
         return {
           content: [{ type: 'text', text: JSON.stringify(board, null, 2) }],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: (err as Error).message }],
+        };
+      }
+    }
+  );
+
+  // 11. sb_select_agent (SWB-FRONT-001)
+  server.tool(
+    'sb_select_agent',
+    'Resolve a target endpoint ID or friendly name into a verified handle with freshness and capability info',
+    {
+      target: z.string().describe('Endpoint ID or friendly name to resolve'),
+      project_id: z.string().optional().describe('Optional project ID filter'),
+      harness: z.string().optional().describe('Optional harness filter'),
+      freshness_bound_ms: z.number().int().positive().optional().describe('Optional max heartbeat age in ms'),
+    },
+    async (params) => {
+      try {
+        const res = await plug.resolveTarget({
+          endpointId: params.target,
+          projectId: params.project_id,
+          harness: params.harness,
+          freshnessBoundMs: params.freshness_bound_ms,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: (err as Error).message }],
+        };
+      }
+    }
+  );
+
+  // 12. sb_dispatch (SWB-FRONT-001)
+  server.tool(
+    'sb_dispatch',
+    'Dispatch an intention (message, assign, continue, stop-work) to a verified target handle',
+    {
+      intention: z.enum(['message', 'assign', 'continue', 'stop-work']).describe('Operator intention'),
+      target: z.string().describe('Target endpoint ID or friendly name'),
+      subject: z.string().optional().describe('Message or job subject'),
+      payload: z.string().optional().describe('JSON or string payload'),
+      job_id: z.string().optional().describe('Job ID (for assign/continue/stop-work)'),
+      attempt_id: z.union([z.string(), z.number()]).optional().describe('Attempt ID (for continue)'),
+      evidence_digest: z.string().optional().describe('Evidence sha256 digest (for continue)'),
+      reply_to_id: z.string().optional().describe('Reply-to message ID (for continue)'),
+      work_id: z.string().optional().describe('Work record ID (for stop-work)'),
+    },
+    async (params) => {
+      let parsedPayload: unknown = params.payload;
+      if (params.payload !== undefined) {
+        try {
+          parsedPayload = JSON.parse(params.payload);
+        } catch {
+          // Keep string if not valid JSON
+        }
+      }
+      try {
+        const receipt = await plug.dispatchIntention({
+          intention: params.intention,
+          endpointId: params.target,
+          subject: params.subject,
+          payload: parsedPayload,
+          jobId: params.job_id,
+          attemptId: params.attempt_id,
+          evidenceDigest: params.evidence_digest,
+          replyToId: params.reply_to_id,
+          workId: params.work_id,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(receipt, null, 2) }],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: (err as Error).message }],
+        };
+      }
+    }
+  );
+
+  // 13. sb_doctor (read-only diagnosis, never mutates)
+  server.tool(
+    'sb_doctor',
+    'Run read-only connection and host diagnostics (never prints secrets, never mutates)',
+    {
+      local_only: z.boolean().optional().describe('Only run local checks without network probes'),
+    },
+    async (params) => {
+      try {
+        const report = await runAntigravityDoctor({
+          baseUrl: plug.config.baseUrl,
+          token: plug.config.token,
+          endpointId: plug.config.endpointId,
+          projectId: plug.config.projectId,
+          configPath: plug.config.configPath,
+          statePath: plug.config.storagePath,
+          timeoutMs: plug.config.timeoutMs,
+          localOnly: params.local_only ?? false,
+          repair: false,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
         };
       } catch (err) {
         return {

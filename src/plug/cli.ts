@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { SwitchboardPlug } from './switchboard-plug.js';
 import { savePlugConfigFile, resolvePlugConfig } from './config.js';
 import { runDoctor } from '../client/switchboard-client.js';
+import { runAntigravityDoctor } from '../adapters/antigravity/doctor.js';
 
 export async function runCli(args: string[] = process.argv.slice(2)): Promise<void> {
   const command = args[0] || 'identify';
@@ -330,16 +331,31 @@ export async function runCli(args: string[] = process.argv.slice(2)): Promise<vo
     }
 
     case 'doctor': {
-      // SWB-PLUG-001: read-only self-check. Uses the resolved plug config;
-      // the credential is sent to the identity endpoint but never printed.
+      // SWB-PLUG-001 / WORKSHOP-DOCTOR-001: read-only by default; --repair
+      // applies only reversible local repairs inside existing authority.
       try {
         const resolved = resolvePlugConfig();
-        const report = await runDoctor({
-          baseUrl: resolved.baseUrl,
-          token: resolved.token,
-          endpointId: resolved.endpointId,
-          timeoutMs: resolved.timeoutMs,
-        });
+        const localOnly = hasFlag('--local');
+        const repair = hasFlag('--repair');
+        const hostMode = hasFlag('--host') || hasFlag('--antigravity') || localOnly || repair;
+        const report = hostMode
+          ? await runAntigravityDoctor({
+              baseUrl: resolved.baseUrl,
+              token: resolved.token,
+              endpointId: resolved.endpointId,
+              projectId: resolved.projectId,
+              configPath: resolved.configPath,
+              statePath: resolved.storagePath,
+              timeoutMs: resolved.timeoutMs,
+              localOnly,
+              repair,
+            })
+          : await runDoctor({
+              baseUrl: resolved.baseUrl,
+              token: resolved.token,
+              endpointId: resolved.endpointId,
+              timeoutMs: resolved.timeoutMs,
+            });
         console.log(JSON.stringify(report, null, 2));
         if (report.status !== 'ready' && report.status !== 'public') {
           process.exitCode = 1;
