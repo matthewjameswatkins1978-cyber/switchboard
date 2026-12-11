@@ -32,6 +32,7 @@ import {
   type Intention,
   type Resolution,
 } from '../front-of-house.js';
+import { getAntigravityCapabilities, type AntigravityCapabilities } from '../adapters/antigravity/capabilities.js';
 
 export interface CompactMessageHeader {
   id: string;
@@ -73,6 +74,7 @@ export interface PlugIdentifyResult {
     state: EndpointState;
     description?: string | null;
   };
+  capabilities: AntigravityCapabilities;
 }
 
 export class SwitchboardPlug {
@@ -114,6 +116,7 @@ export class SwitchboardPlug {
       hasToken: this.config.hasToken,
       tokenSha256,
       stats,
+      capabilities: getAntigravityCapabilities(),
     };
   }
 

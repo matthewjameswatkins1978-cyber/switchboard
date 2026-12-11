@@ -1,0 +1,25 @@
+{
+  "switchboard-checkpoint-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/run-hook.mjs SessionStart",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/run-hook.mjs PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/run-hook.mjs Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}
