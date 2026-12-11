@@ -91,6 +91,50 @@ describe('plug enrolment (named-request flow)', () => {
     expect(JSON.stringify(res)).not.toContain('req-token-1');
   });
 
+  it('delegated enrolment via machine enroller mints, saves own credential, clocks in', async () => {
+    const enrollerFile = path.join(tempDir, 'enroller.token');
+    fs.writeFileSync(enrollerFile, 'enroller-secret-0123456789abcdef\n', 'utf8');
+    let seenAuth = '';
+    let seenBody: Record<string, unknown> = {};
+    vi.stubGlobal('fetch', async (url: string | URL, init?: RequestInit) => {
+      const u = new URL(String(url));
+      const method = init?.method ?? 'GET';
+      if (u.pathname === '/api/v1/enrol' && method === 'POST') {
+        seenAuth = new Headers(init?.headers).get('authorization') ?? '';
+        seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonRes(201, { endpointId: 'delegated-1', projectId: 'workshop', role: 'agent', scopes: ['read', 'write'], status: 'enrolled' });
+      }
+      if (u.pathname === '/api/v1/clock-in' && method === 'POST') {
+        return jsonRes(200, { endpointId: 'delegated-1', projectId: 'workshop', state: 'available', receiving: true, assignable: true, clockedInAt: 1 });
+      }
+      return jsonRes(404, { error: { message: `unstubbed ${method} ${u.pathname}` } });
+    });
+
+    const plug = makePlug();
+    const res = await plug.enrolViaEnroller({ endpointId: 'delegated-1', name: 'Delegated One', enrollerTokenFile: enrollerFile });
+    expect(res.status).toBe('enrolled');
+    expect(res.via).toBe('machine-enroller');
+    expect(res.clockIn).toMatchObject({ receiving: true });
+    expect(seenAuth).toBe('Bearer enroller-secret-0123456789abcdef');
+    expect(seenBody).toMatchObject({ id: 'delegated-1', name: 'Delegated One' });
+    expect(typeof seenBody.token).toBe('string');
+    expect((seenBody.token as string).length).toBeGreaterThanOrEqual(16);
+
+    const saved = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    expect(saved.token).toBe(seenBody.token);
+    expect(saved.endpointId).toBe('delegated-1');
+    const printed = JSON.stringify(res);
+    expect(printed).not.toContain(seenBody.token as string);
+    expect(printed).not.toContain('enroller-secret-0123456789abcdef');
+  });
+
+  it('delegated enrolment without an enroller credential file fails actionably', async () => {
+    const plug = makePlug();
+    await expect(
+      plug.enrolViaEnroller({ endpointId: 'delegated-2', name: 'Two', enrollerTokenFile: path.join(tempDir, 'missing.token') }),
+    ).rejects.toThrow(/enroller credential not found/);
+  });
+
   it('resume with no pending enrolment fails actionably', async () => {
     const plug = makePlug();
     await expect(plug.enrol({ resume: true })).rejects.toThrow(/no pending enrolment/);

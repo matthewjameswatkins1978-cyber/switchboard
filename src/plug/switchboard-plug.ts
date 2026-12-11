@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   SwitchboardClient,
   createClientStorage,
@@ -503,10 +505,11 @@ export class SwitchboardPlug {
   // a pending enrolment persists in the config file so `sb enrol --resume`
   // completes it without re-requesting.
 
-  private async enrolFetch(path: string, init: { method: string; body?: unknown; enrolToken?: string }): Promise<{ status: number; body: Record<string, unknown> }> {
+  private async enrolFetch(path: string, init: { method: string; body?: unknown; enrolToken?: string; authToken?: string }): Promise<{ status: number; body: Record<string, unknown> }> {
     const headers: Record<string, string> = { 'X-Switchboard-Protocol': '1' };
     if (init.body !== undefined) headers['Content-Type'] = 'application/json';
     if (init.enrolToken) headers['X-Enrol-Token'] = init.enrolToken;
+    if (init.authToken) headers.Authorization = `Bearer ${init.authToken}`;
     const res = await fetch(`${this.config.baseUrl}${path}`, {
       method: init.method,
       headers,
@@ -626,6 +629,66 @@ export class SwitchboardPlug {
       return { status: String(polled.status ?? 'pending'), requestId, endpointId: input.endpointId, projectId: input.projectId, nextAction: 'ask an admin (role admin + admin scope) to approve, then run: sb enrol --resume' };
     }
     return this.redeemAndFinish({ requestToken, token, endpointId: input.endpointId, projectId: input.projectId });
+  }
+
+  /**
+   * P1 delegated enrolment: mint a new identity through the elected machine
+   * enroller (`POST /api/v1/enrol`, server-side `requireEnrolAuthority`).
+   * The enroller credential is read from its file (never printed, never
+   * stored in plug config); the new identity's own credential is generated
+   * here, saved to plug config (unless `save: false`), and clocked in.
+   * Enrolment stays within the enroller's project — the returned
+   * `projectId` is server truth, not the local config's assumption.
+   */
+  async enrolViaEnroller(input: {
+    endpointId: string;
+    name: string;
+    enrollerTokenFile?: string;
+    save?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const tokenFile = input.enrollerTokenFile
+      ?? process.env.SWITCHBOARD_ENROLLER_TOKEN_FILE
+      ?? path.join(os.homedir(), '.pi', 'switchboard', 'enroller.token');
+    let enrollerToken = '';
+    try {
+      enrollerToken = fs.readFileSync(tokenFile, 'utf8').trim();
+    } catch {
+      throw new Error(`enroller credential not found at ${tokenFile}; create it via the elected-enroller bootstrap (see CONNECT.md) or pass --enroller-token-file`);
+    }
+    if (!enrollerToken) throw new Error(`enroller credential file ${tokenFile} is empty`);
+    const token = crypto.randomBytes(32).toString('hex');
+    const { status, body } = await this.enrolFetch('/api/v1/enrol', {
+      method: 'POST',
+      authToken: enrollerToken,
+      body: { id: input.endpointId, name: input.name, token },
+    });
+    if (status !== 201) {
+      const msg = typeof body.error === 'object' && body.error !== null ? (body.error as Record<string, unknown>).message : undefined;
+      throw new Error(`delegated enrolment failed (HTTP ${status})${typeof msg === 'string' ? `: ${msg}` : ''}`);
+    }
+    const projectId = typeof body.projectId === 'string' ? body.projectId : this.config.projectId;
+    let configPath: string | undefined;
+    if (input.save !== false) {
+      configPath = savePlugConfigFile({ token, endpointId: input.endpointId, projectId });
+    }
+    const client = new SwitchboardClient({
+      baseUrl: this.config.baseUrl,
+      token,
+      endpointId: input.endpointId,
+      storage: this.storage,
+      timeoutMs: this.config.timeoutMs,
+    });
+    const clockIn = await client.clockInDirect({});
+    return {
+      status: 'enrolled',
+      via: 'machine-enroller',
+      endpointId: typeof body.endpointId === 'string' ? body.endpointId : input.endpointId,
+      projectId,
+      scopes: body.scopes,
+      ...(configPath ? { configPath } : {}),
+      clockIn,
+      verifyNext: 'sb doctor',
+    };
   }
 
   /**

@@ -268,6 +268,22 @@ export async function runCli(args: string[] = process.argv.slice(2)): Promise<vo
     case 'enrol': {
       const waitStr = getArg('--wait-seconds');
       try {
+        if (hasFlag('--via-enroller')) {
+          const endpointId = getArg('--endpoint');
+          const name = getArg('--name');
+          if (!endpointId || !name) {
+            console.error('Usage: sb enrol --via-enroller --endpoint <id> --name "<name>" [--enroller-token-file <path>] [--no-save]');
+            process.exit(1);
+          }
+          const delegated = await plug.enrolViaEnroller({
+            endpointId,
+            name,
+            enrollerTokenFile: getArg('--enroller-token-file'),
+            save: !hasFlag('--no-save'),
+          });
+          console.log(JSON.stringify(delegated, null, 2));
+          break;
+        }
         const result = await plug.enrol({
           resume: hasFlag('--resume'),
           projectId: getArg('--project'),
