@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { SwitchboardPlug } from './switchboard-plug.js';
 import { savePlugConfigFile, resolvePlugConfig } from './config.js';
+import { runDoctor } from '../client/switchboard-client.js';
 
 export async function runCli(args: string[] = process.argv.slice(2)): Promise<void> {
   const command = args[0] || 'identify';
@@ -328,6 +329,28 @@ export async function runCli(args: string[] = process.argv.slice(2)): Promise<vo
       break;
     }
 
+    case 'doctor': {
+      // SWB-PLUG-001: read-only self-check. Uses the resolved plug config;
+      // the credential is sent to the identity endpoint but never printed.
+      try {
+        const resolved = resolvePlugConfig();
+        const report = await runDoctor({
+          baseUrl: resolved.baseUrl,
+          token: resolved.token,
+          endpointId: resolved.endpointId,
+          timeoutMs: resolved.timeoutMs,
+        });
+        console.log(JSON.stringify(report, null, 2));
+        if (report.status !== 'ready' && report.status !== 'public') {
+          process.exitCode = 1;
+        }
+      } catch (err) {
+        console.error('Doctor failed:', (err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
     case 'daemon': {
       const stopAfterStr = getArg('--stop-after');
       const stopAfterMs = stopAfterStr ? parseInt(stopAfterStr, 10) * 1000 : undefined;
@@ -432,6 +455,7 @@ Commands:
   status --state <state>       Update presence status
   endpoints                    List registered endpoints
   board                        Show board overview
+  doctor                       Connection self-check (no secrets, read-only)
   daemon [--stop-after <sec>]  Run background adaptive polling loop
   config [show | set <k> <v>]  View or edit local config
 `);

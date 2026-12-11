@@ -237,6 +237,173 @@ function computeEndpointStagger(endpointId: string, maxMs = 3000): number {
   return Math.abs(hash) % maxMs;
 }
 
+// ── SWB-PLUG-001: non-destructive connection doctor ─────────────────────
+// Reuses the existing public endpoints (/health, /api/v1/discovery) and the
+// authenticated identity/readiness endpoints. Read-only: sends no messages,
+// changes no presence, enrols nothing, and never prints token material.
+export interface DoctorCheck {
+  name: string;
+  status: 'pass' | 'fail' | 'skip';
+  detail: string;
+  nextAction?: string;
+}
+
+export interface DoctorReport {
+  status: 'ready' | 'public' | 'degraded' | 'unauthenticated' | 'unreachable';
+  baseUrl: string;
+  checks: DoctorCheck[];
+  identity?: {
+    endpointId: string;
+    projectId: string;
+    role: string;
+    scopes: string[];
+    expiresAt: number | null;
+  };
+  nextActions: string[];
+  checkedAt: number;
+}
+
+export async function runDoctor(opts: {
+  baseUrl: string;
+  token?: string;
+  endpointId?: string;
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<DoctorReport> {
+  const baseUrl = opts.baseUrl.replace(/\/$/, '');
+  const fetchFn = opts.fetchFn ?? globalThis.fetch;
+  const timeoutMs = opts.timeoutMs ?? 15000;
+  const checks: DoctorCheck[] = [];
+  const nextActions: string[] = [];
+  const note = (a?: string) => { if (a && !nextActions.includes(a)) nextActions.push(a); };
+
+  async function probe(path: string, withAuth: boolean): Promise<{ status: number; body: any }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers: Record<string, string> = { 'X-Switchboard-Protocol': '1' };
+      if (withAuth && opts.token) headers.Authorization = `Bearer ${opts.token}`;
+      const res = await fetchFn(`${baseUrl}${path}`, { method: 'GET', headers, signal: controller.signal });
+      const body = await res.json().catch(() => ({}));
+      return { status: res.status, body };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  let reachable = false;
+  try {
+    const health = await probe('/health', false);
+    if (health.status === 200 && health.body?.status === 'ok') {
+      reachable = true;
+      checks.push({ name: 'health', status: 'pass', detail: `server ok (version ${health.body.version ?? 'unknown'}, mode ${health.body.mode ?? 'unknown'})` });
+    } else {
+      checks.push({ name: 'health', status: 'fail', detail: `GET /health returned HTTP ${health.status}` });
+    }
+  } catch (err) {
+    checks.push({ name: 'health', status: 'fail', detail: `GET /health failed: ${sanitizeErrorMessage((err as Error).message)}` });
+  }
+  if (!reachable) {
+    const action = 'Check the service URL (SWITCHBOARD_URL / config baseUrl) and that the service is running; GET /health should return status ok. See CONNECT.md.';
+    checks.push({ name: 'discovery', status: 'skip', detail: 'skipped: server unreachable' });
+    checks.push({ name: 'identity', status: 'skip', detail: 'skipped: server unreachable' });
+    checks.push({ name: 'readiness', status: 'skip', detail: 'skipped: server unreachable' });
+    note(action);
+    return { status: 'unreachable', baseUrl, checks, nextActions, checkedAt: Date.now() };
+  }
+
+  let discoveryOk = false;
+  try {
+    const disc = await probe('/api/v1/discovery', false);
+    const supported: unknown[] = Array.isArray(disc.body?.protocol?.supported) ? disc.body.protocol.supported : [];
+    if (disc.status === 200 && supported.includes(1)) {
+      discoveryOk = true;
+      checks.push({ name: 'discovery', status: 'pass', detail: `protocol v1 supported; MCP at ${disc.body?.connection?.mcp?.streamableHttp ?? '/mcp'}` });
+    } else {
+      const action = 'Server discovery does not offer protocol v1. Point the client at a current Switchboard service; do not downgrade the shared contract.';
+      checks.push({ name: 'discovery', status: 'fail', detail: `GET /api/v1/discovery HTTP ${disc.status}, supported=${JSON.stringify(supported)}`, nextAction: action });
+      note(action);
+    }
+  } catch (err) {
+    const action = 'Discovery failed after health passed; retry once, then check service logs. See CONNECT.md.';
+    checks.push({ name: 'discovery', status: 'fail', detail: sanitizeErrorMessage((err as Error).message), nextAction: action });
+    note(action);
+  }
+
+  if (!opts.token) {
+    const action = 'No credential configured. If this endpoint already exists, re-present its existing credential (SWITCHBOARD_TOKEN or plug config token) — reconnecting must not create a duplicate endpoint. If genuinely new, enrol via POST /api/v1/enrol/request (see CONNECT.md).';
+    checks.push({ name: 'identity', status: 'skip', detail: 'no credential configured', nextAction: action });
+    checks.push({ name: 'readiness', status: 'skip', detail: 'no credential configured' });
+    note(action);
+    // SWB-PLUG-001 R1: public success requires a supported discovery result;
+    // an incompatible server is degraded, never a false-success public.
+    return { status: discoveryOk ? 'public' : 'degraded', baseUrl, checks, nextActions, checkedAt: Date.now() };
+  }
+
+  let identity: DoctorReport['identity'];
+  try {
+    const id = await probe('/api/v1/auth/identity', true);
+    if (id.status === 200 && id.body?.endpointId) {
+      identity = {
+        endpointId: String(id.body.endpointId),
+        projectId: String(id.body.projectId ?? ''),
+        role: String(id.body.role ?? ''),
+        scopes: Array.isArray(id.body.scopes) ? id.body.scopes.map(String) : [],
+        expiresAt: typeof id.body.expiresAt === 'number' ? id.body.expiresAt : null,
+      };
+      checks.push({ name: 'identity', status: 'pass', detail: `${identity.endpointId} (${identity.projectId}, ${identity.role}, scopes ${identity.scopes.join(',') || 'none'})` });
+      if (opts.endpointId && opts.endpointId !== identity.endpointId) {
+        const action = `Configured endpoint '${opts.endpointId}' does not match the credential's endpoint '${identity.endpointId}'. Fix local config to the credential's endpoint instead of enrolling a duplicate.`;
+        checks.push({ name: 'endpoint-match', status: 'fail', detail: action, nextAction: action });
+        note(action);
+      } else {
+        checks.push({ name: 'endpoint-match', status: 'pass', detail: 'configured endpoint matches credential' });
+      }
+    } else {
+      const action = 'Credential rejected by /api/v1/auth/identity. Re-present the credential issued for THIS endpoint (check SWITCHBOARD_TOKEN / config token file), or enrol/reconnect as in CONNECT.md. Never copy another endpoint\'s credential.';
+      checks.push({ name: 'identity', status: 'fail', detail: `HTTP ${id.status}: ${sanitizeErrorMessage(String(id.body?.error?.message ?? 'unauthenticated'))}`, nextAction: action });
+      checks.push({ name: 'endpoint-match', status: 'skip', detail: 'skipped: identity not proven' });
+      checks.push({ name: 'readiness', status: 'skip', detail: 'skipped: identity not proven' });
+      note(action);
+      return { status: 'unauthenticated', baseUrl, checks, nextActions, checkedAt: Date.now() };
+    }
+  } catch (err) {
+    const action = 'Identity probe failed. Retry once; if it persists, re-check the credential and service logs. See CONNECT.md.';
+    checks.push({ name: 'identity', status: 'fail', detail: sanitizeErrorMessage((err as Error).message), nextAction: action });
+    checks.push({ name: 'endpoint-match', status: 'skip', detail: 'skipped: identity not proven' });
+    checks.push({ name: 'readiness', status: 'skip', detail: 'skipped: identity not proven' });
+    note(action);
+    return { status: 'unauthenticated', baseUrl, checks, nextActions, checkedAt: Date.now() };
+  }
+
+  try {
+    const ready = await probe('/api/v1/readiness', true);
+    if (ready.status === 200 && ready.body?.ready === true) {
+      checks.push({ name: 'readiness', status: 'pass', detail: 'authenticated readiness ok' });
+    } else {
+      const action = 'Server and identity are fine but readiness is failing. Check the service database/health on the server side; the client needs no change. The mailbox remains durable; retry sends later.';
+      checks.push({ name: 'readiness', status: 'fail', detail: `GET /api/v1/readiness HTTP ${ready.status}`, nextAction: action });
+      note(action);
+      return { status: 'degraded', baseUrl, checks, identity, nextActions, checkedAt: Date.now() };
+    }
+  } catch (err) {
+    const action = 'Readiness probe failed after identity passed; retry once, then check server logs. See CONNECT.md.';
+    checks.push({ name: 'readiness', status: 'fail', detail: sanitizeErrorMessage((err as Error).message), nextAction: action });
+    note(action);
+    return { status: 'degraded', baseUrl, checks, identity, nextActions, checkedAt: Date.now() };
+  }
+
+  const failed = checks.some((c) => c.status === 'fail');
+  return {
+    status: failed ? 'degraded' : 'ready',
+    baseUrl,
+    checks,
+    identity,
+    nextActions,
+    checkedAt: Date.now(),
+  };
+}
+
 export class SwitchboardClient {
   private baseUrl: string;
   private token: string;
@@ -662,6 +829,17 @@ export class SwitchboardClient {
   async getBoardDirect(): Promise<BoardSummary> {
     const res = await this.fetchWithAuth(`${this.baseUrl}/api/v1/board`, { method: 'GET' });
     return (await res.json()) as BoardSummary;
+  }
+
+  /** SWB-PLUG-001: non-destructive connection self-check (see runDoctor). */
+  async doctor(): Promise<DoctorReport> {
+    return runDoctor({
+      baseUrl: this.baseUrl,
+      token: this.token,
+      endpointId: this.endpointId,
+      fetchFn: this.fetchFn,
+      timeoutMs: this.timeoutMs,
+    });
   }
 
   private async fetchWithAuth(url: string, init: RequestInit): Promise<Response> {
