@@ -206,6 +206,128 @@ export async function runCli(args: string[] = process.argv.slice(2)): Promise<vo
       break;
     }
 
+    case 'resolve': {
+      const target = args[1];
+      if (!target || target.startsWith('-')) {
+        console.error('Usage: sb resolve <endpoint-id-or-name> [--project <id>] [--harness <h>] [--freshness-ms <n>]');
+        process.exit(1);
+      }
+      try {
+        const freshness = getArg('--freshness-ms');
+        const result = await plug.resolveTarget({
+          // Exact ids and friendly names both resolve; selector tries id
+          // match first via endpointId, then name — pass both spellings.
+          endpointId: target,
+          projectId: getArg('--project'),
+          harness: getArg('--harness'),
+          freshnessBoundMs: freshness ? parseInt(freshness, 10) : undefined,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        if (!result.ok) process.exit(1);
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
+    case 'dispatch': {
+      const intention = getArg('--intention');
+      const to = getArg('--to');
+      if (!intention || !to) {
+        console.error('Usage: sb dispatch --intention <message|assign|continue|stop-work> --to <endpoint-or-name> --id <message-id> [--job-id <id>] [--attempt <n>] [--digest <sha256>] [--reply-to <id>] [--work-id <id>] [--subject "<s>"] [--payload "<json>"]');
+        process.exit(1);
+      }
+      let payload: unknown = undefined;
+      const payloadStr = getArg('--payload');
+      if (payloadStr !== undefined) {
+        try { payload = JSON.parse(payloadStr); } catch { payload = payloadStr; }
+      }
+      try {
+        const result = await plug.dispatchIntention({
+          intention: intention as 'message' | 'assign' | 'continue' | 'stop-work',
+          endpointId: to,
+          id: getArg('--id'),
+          subject: getArg('--subject'),
+          payload,
+          jobId: getArg('--job-id') ?? null,
+          attemptId: getArg('--attempt') ?? null,
+          evidenceDigest: getArg('--digest') ?? null,
+          replyToId: getArg('--reply-to') ?? null,
+          workId: getArg('--work-id') ?? null,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        if (result.stage === 'refused') process.exit(1);
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
+    case 'enrol': {
+      const waitStr = getArg('--wait-seconds');
+      try {
+        if (hasFlag('--via-enroller')) {
+          const endpointId = getArg('--endpoint');
+          const name = getArg('--name');
+          if (!endpointId || !name) {
+            console.error('Usage: sb enrol --via-enroller --endpoint <id> --name "<name>" [--enroller-token-file <path>] [--no-save]');
+            process.exit(1);
+          }
+          const delegated = await plug.enrolViaEnroller({
+            endpointId,
+            name,
+            enrollerTokenFile: getArg('--enroller-token-file'),
+            save: !hasFlag('--no-save'),
+          });
+          console.log(JSON.stringify(delegated, null, 2));
+          break;
+        }
+        const result = await plug.enrol({
+          resume: hasFlag('--resume'),
+          projectId: getArg('--project'),
+          endpointId: getArg('--endpoint'),
+          name: getArg('--name'),
+          reason: getArg('--reason'),
+          waitMs: waitStr ? parseInt(waitStr, 10) * 1000 : 0,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        if (result.status === 'pending') {
+          console.error('Pending: an admin must approve (see CONNECT.md), then run: sb enrol --resume');
+        }
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
+    case 'clock-in': {
+      try {
+        const result = await plug.clockIn({ receiving: !hasFlag('--no-receiving') });
+        console.log(JSON.stringify(result, null, 2));
+        if (!result.receiving) {
+          console.error('Not receiving: clock-in without a receive declaration (or no live read scope). Declare a receive route or check credentials.');
+        }
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
+    case 'clock-out': {
+      try {
+        const result = await plug.clockOut(getArg('--note'));
+        console.log(JSON.stringify(result, null, 2));
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+      break;
+    }
+
     case 'daemon': {
       const stopAfterStr = getArg('--stop-after');
       const stopAfterMs = stopAfterStr ? parseInt(stopAfterStr, 10) * 1000 : undefined;
@@ -299,6 +421,11 @@ Commands:
   inbox [--unread] [--limit N] Query durable local inbox
   read <id>                    Read message body and mark as read
   send --to <recipient>        Send addressed message
+  resolve <target>             Resolve endpoint/name to a verified handle (front-of-house)
+  dispatch --intention <i>     Dispatch by intention (message|assign|continue|stop-work)
+  enrol --project <id>         Named-request enrolment (then admin approves; sb enrol --resume)
+  clock-in [--no-receiving]    Declare receiving presence (enrolled is not yet receiving)
+  clock-out [--note "<n>"]     Withdraw availability, preserving credentials and mail
   reply --reply-to <id>        Reply to message with thread correlation
   ack --message-id <id>        Acknowledge delivery
   sync                         Run immediate sync cycle
