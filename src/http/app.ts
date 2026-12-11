@@ -131,6 +131,26 @@ export function createSwitchboardApp(deps: AppDependencies) {
         maxAggregateBatchBytes: MAX_AGGREGATE_BATCH_BYTES,
       },
       serverTime: Date.now(),
+      // SWB-PLUG-001: one machine-readable connection descriptor on the
+      // existing public discovery endpoint — no second discovery mechanism.
+      connection: {
+        health: '/health',
+        discovery: '/api/v1/discovery',
+        identity: '/api/v1/auth/identity',
+        readiness: '/api/v1/readiness',
+        enrolment: {
+          request: 'POST /api/v1/enrol/request',
+          poll: 'GET /api/v1/enrol/request',
+          redeem: 'POST /api/v1/enrol/redeem',
+          clockIn: 'POST /api/v1/clock-in',
+        },
+        mcp: { streamableHttp: '/mcp', sse: '/mcp/sse', messages: '/mcp/messages' },
+        http: '/api/v1',
+        authentication: 'Authorization: Bearer <endpoint-token>',
+        protocolHeader: PROTOCOL_HEADER,
+        doctor: 'sb doctor, or SwitchboardClient.doctor()',
+        guide: 'CONNECT.md',
+      },
     });
   });
 
