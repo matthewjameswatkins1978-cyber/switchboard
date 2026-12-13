@@ -510,14 +510,12 @@ export function createSwitchboardApp(deps: AppDependencies) {
 
   app.get('/api/v1/admin/enrolment-requests', async (c) => {
     const principal = await requirePrincipal(c);
-    requireAdmin(principal, 'listEnrolmentRequests');
-    const requests = await auth.listEnrolmentRequests(principal.projectId);
+    const requests = await auth.listEnrolmentRequests(principal, c.req.query('id') === undefined ? undefined : Number(c.req.query('id')), c.req.query('status') === 'pending');
     return c.json({ requests });
   });
 
   app.post('/api/v1/admin/enrolment-requests/:id/decide', async (c) => {
     const principal = await requirePrincipal(c);
-    requireAdmin(principal, 'decideEnrolmentRequest');
     const id = Number(c.req.param('id'));
     if (!Number.isInteger(id) || id <= 0) {
       throw new SwitchboardError('INVALID_INPUT', 'Enrolment request id must be a positive integer');

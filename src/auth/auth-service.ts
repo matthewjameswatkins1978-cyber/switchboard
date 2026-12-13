@@ -932,54 +932,55 @@ export class AuthService {
     };
   }
 
-  /**
-   * OWNER action on an enrolment request. Approval marks the named request
-   * redeemable by its holder; the owner never sees or handles any secret.
-   * Denial is final and records who decided. Neither decision expires.
-   */
-  async decideEnrolmentRequest(
-    actor: AuthPrincipal,
-    requestId: number,
-    decision: 'approve' | 'deny'
-  ): Promise<{ id: number; status: string }> {
-    if (actor.role !== 'admin' || !actor.scopes.includes('admin')) {
-      throw new SwitchboardError('FORBIDDEN', 'Enrolment request decisions require an admin credential');
+  private async requireReviewer(actor: AuthPrincipal) {
+    if (actor.role === 'admin' && actor.scopes.includes('admin')) return;
+    // Election already permits direct creation of the same fixed agent grant.
+    // Neither ordinary access management nor a machine token alone suffices.
+    const writable = actor.scopes.includes('read') && actor.scopes.includes('write');
+    const steward = actor.steward && actor.scopes.includes('access-manage');
+    if (actor.role !== 'agent' || !(writable || steward) ||
+        !await resolveEnrolAuthority(this.db, actor.projectId, actor.endpointId)) {
+      throw new SwitchboardError('FORBIDDEN', 'Active owner enrolment election required');
     }
-    const row = await this.db.queryFirst<{ id: number; project_id: string; status: string }>(
-      `SELECT id, project_id, status FROM enrolment_requests WHERE id = ?`,
-      [requestId]
-    );
+  }
+
+  async decideEnrolmentRequest(actor: AuthPrincipal, requestId: number, decision: 'approve' | 'deny') {
+    if (decision !== 'approve' && decision !== 'deny') throw new SwitchboardError('INVALID_INPUT', 'Invalid decision');
+    const [row] = await this.listEnrolmentRequests(actor, requestId);
     if (!row) {
-      throw new SwitchboardError('NOT_FOUND', `Enrolment request ${requestId} not found`);
+      // Preserve the existing admin HTTP contract without exposing foreign ids to stewards.
+      if (actor.role === 'admin' && actor.scopes.includes('admin') &&
+          await this.db.queryFirst('SELECT id FROM enrolment_requests WHERE id = ?', [requestId])) {
+        throw new SwitchboardError('FORBIDDEN', 'Enrolment request belongs to another project');
+      }
+      throw new SwitchboardError('NOT_FOUND', 'Unknown project enrolment request');
     }
-    if (row.project_id !== actor.projectId) {
-      throw new SwitchboardError('FORBIDDEN', 'Enrolment request belongs to another project');
-    }
-    if (row.status !== 'pending') {
-      throw new SwitchboardError(
-        'CONFLICT',
-        `Enrolment request ${requestId} is already '${row.status}'; decisions are final`
-      );
-    }
-    if (decision === 'deny') {
+    if (row.endpointId === actor.endpointId) throw new SwitchboardError('FORBIDDEN', 'Self approval prohibited');
+    const status = decision === 'approve' ? 'approved' : 'denied';
+    if (row.status === 'pending') {
+      // Recheck the delegation in the conditional write, including on D1.
       await this.db.execute(
-        `UPDATE enrolment_requests SET status = 'denied', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'`,
-        [Date.now(), actor.endpointId, requestId]
+        `UPDATE enrolment_requests SET status = ?, decided_at = ?, decided_by = ?
+         WHERE id = ? AND project_id = ? AND endpoint_id = ? AND status = 'pending'
+         AND (? = 1 OR EXISTS (SELECT 1 FROM access_bindings WHERE project_id = ? AND endpoint_id = ?
+           AND enrol_election = 'elected' AND (? = 1 OR consent_status = 'consented')))`,
+        [status, Date.now(), actor.endpointId, requestId, actor.projectId, row.endpointId,
+         actor.role === 'admin' && actor.scopes.includes('admin') ? 1 : 0, actor.projectId, actor.endpointId,
+         actor.scopes.includes('read') && actor.scopes.includes('write') ? 1 : 0]
       );
-      return { id: requestId, status: 'denied' };
     }
-    await this.db.execute(
-      `UPDATE enrolment_requests SET status = 'approved', decided_at = ?, decided_by = ?
-       WHERE id = ? AND status = 'pending'`,
-      [Date.now(), actor.endpointId, requestId]
-    );
-    return { id: requestId, status: 'approved' };
+    const [receipt] = await this.listEnrolmentRequests(actor, requestId);
+    if (receipt?.status !== status || receipt.decidedBy !== actor.endpointId) {
+      throw new SwitchboardError('CONFLICT', 'Request replaced or decision already final');
+    }
+    return receipt;
   }
 
   async listEnrolmentRequests(
-    projectId: string
+    actor: AuthPrincipal, requestId?: number, pendingOnly = false
   ): Promise<
     Array<{
+      projectId: string; role: string; permissions: string[];
       id: number;
       endpointId: string;
       name: string;
@@ -991,6 +992,11 @@ export class AuthService {
       redeemedAt: number | null;
     }>
   > {
+    await this.requireReviewer(actor);
+    if (requestId !== undefined && (!Number.isSafeInteger(requestId) || requestId <= 0)) {
+      throw new SwitchboardError('INVALID_INPUT', 'Invalid request id');
+    }
+    const filter = requestId !== undefined ? ' AND id = ?' : pendingOnly ? " AND status = 'pending'" : '';
     const rows = await this.db.query<{
       id: number;
       endpoint_id: string;
@@ -1003,10 +1009,11 @@ export class AuthService {
       redeemed_at: number | null;
     }>(
       `SELECT id, endpoint_id, name, reason, status, requested_at, decided_at, decided_by, redeemed_at
-       FROM enrolment_requests WHERE project_id = ? ORDER BY id DESC LIMIT 200`,
-      [projectId]
+       FROM enrolment_requests WHERE project_id = ?${filter} ORDER BY id DESC LIMIT 200`,
+      requestId === undefined ? [actor.projectId] : [actor.projectId, requestId]
     );
     return rows.map((r) => ({
+      projectId: actor.projectId, role: 'agent', permissions: ['read', 'write'],
       id: r.id,
       endpointId: r.endpoint_id,
       name: r.name,
