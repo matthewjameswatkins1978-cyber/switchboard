@@ -366,6 +366,14 @@ export function createSwitchboardMcpServer(
   // caller-supplied field. Provider-prefixed truthful descriptions.
   if (options.authService) {
     const auth = options.authService;
+    server.tool('switchboard_enrolment_list', 'List pending requests or inspect one request and its decision receipt by id.', {
+      request_id: z.number().int().positive().optional(),
+    }, async ({ request_id }) => auditedResult('switchboard_enrolment_list',
+      await auth.listEnrolmentRequests(principal, request_id, true)));
+    server.tool('switchboard_enrolment_decide', 'Approve or deny an ordinary project enrolment after verifying its identity.', {
+      request_id: z.number().int().positive(), decision: z.enum(['approve', 'deny']),
+    }, async ({ request_id, decision }) => auditedResult('switchboard_enrolment_decide',
+      await auth.decideEnrolmentRequest(principal, request_id, decision)));
     server.tool(
       'switchboard_access_set',
       {

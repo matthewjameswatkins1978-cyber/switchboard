@@ -118,6 +118,32 @@ describe('Universal enrolment + clock-in/out (SWB-CLOCK-IN-001)', () => {
     return redeemed;
   }
 
+  it('requires election, preserves receipts and respects withdrawal and project boundaries', async () => {
+    const owner = await authService.authenticate(adminToken);
+    const identityId = 'plain-agent';
+    const { body } = await requestEnrol('review-target');
+    const id = body.requestId;
+    const actor = { ...await authService.authenticate(plainToken), scopes: ['access-manage'], steward: true };
+    await authService.approveStewardConsent(owner, { identityId, requestId: 'approve-reviewer' });
+    await expect(authService.listEnrolmentRequests(actor)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(authService.decideEnrolmentRequest(await authService.authenticate(plainToken), id, 'approve'))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await authService.electEnrolment(owner, { identityId, requestId: 'elect-reviewer' });
+    const path = '/api/v1/admin/enrolment-requests';
+    expect((await request('GET', path + '?status=pending', plainToken)).body.requests[0].id).toBe(id);
+    expect((await request('POST', path + '/' + id + '/decide', plainToken, { decision: 'approve' })).status).toBe(200);
+    await expect(authService.decideEnrolmentRequest({ ...owner, projectId: 'other' }, id, 'approve'))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(authService.decideEnrolmentRequest({ ...owner, endpointId: 'review-target' }, id, 'approve'))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const receipt = await authService.decideEnrolmentRequest(actor, id, 'approve');
+    expect(receipt).toMatchObject({ id, status: 'approved', decidedBy: identityId, permissions: ['read', 'write'] });
+    expect(await new AuthService(db).decideEnrolmentRequest(actor, id, 'approve')).toEqual(receipt);
+    await expect(authService.decideEnrolmentRequest(actor, id, 'deny')).rejects.toMatchObject({ code: 'CONFLICT' });
+    await authService.clearEnrolmentElection(owner, identityId);
+    await expect(authService.listEnrolmentRequests(actor)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+
   describe('enrolment request flow', () => {
     it('any compatible client joins from any namespace; unsafe ids are rejected', async () => {
       // Non-Pi clients can finally pick their own stable name.
