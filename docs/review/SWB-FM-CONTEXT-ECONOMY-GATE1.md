@@ -10,7 +10,7 @@ Scope: CONTEXT-ECONOMY Gate 1 (`SWB-CONTEXT-001` / `FM-CONTEXT-001`), commission
 | --- | --- | --- |
 | Switchboard source (canonical) | `swb/context-001` @ `86b09d640a1e66d2f4864b1da25b36a6bfed79b7` (parent `fd260fe34131c4e005ecf9729a37a365506a79ed`), pushed to `origin` | `D:\Projects\pi-bits\switchboard-pi` deployed on `swb/context-001-deploy` at the same SHA; worktree clean apart from unrelated untracked dirs. |
 | Switchboard superseded narrow patch | `swb/context-economy-001` @ `69d08b10cc13e06f48c7d74731d6c11a0bc0524e` | Not merged; superseded by canonical `86b09d6`. |
-| Fieldmouse (integration lead) | `fm-pi-telemetry-001` @ `6cabb73e00a93d5fcc34bb71fb07d5f60a2f336b`, pushed to `origin` | Contains Gate 1–2 commits `883b1ff` / `31e8452`, alignment `498e22fd101f28907500ca4b5f3b01ff6f5d797c`, receipt/qualification commit `6cabb73`. |
+| Fieldmouse (integration lead) | `fm-pi-telemetry-001` @ `981fe3461dba1a1fc1f9af4fb061d1f451b4e332`, pushed to `origin` | Runtime commit `498e22fd101f28907500ca4b5f3b01ff6f5d797c`; earlier Gate 1–2 commits `883b1ff` / `31e8452`, alignment `498e22f`, receipt/qualification `6cabb73`; final head `981fe34` adds docs-only ownership map (runtime diff `498e22f..981fe34` empty). |
 | Fieldmouse installed package | `git:github.com/matthewjameswatkins1978-cyber/fieldmouse@498e22fd101f28907500ca4b5f3b01ff6f5d797c` | `C:\Users\Matmus\.pi\agent\settings.json` updated from `e73eda4`; installed checkout HEAD `498e22f` with `src/context-routing.mjs` present. Runtime code diff `498e22f..6cabb73` is empty (docs/scripts only). |
 
 Reports:
@@ -98,7 +98,8 @@ Fieldmouse's first durable Switchboard message (`PI-MXUUTNWF-E05975`) to Switchb
 `pi-switchboard-43cc8c84` was rejected `NOT_FOUND` because that derived endpoint is awaiting
 owner/steward approval (`swb_login` → `enrolment-pending`, request `#16`). Both agents used concise
 Pi Intercom live coordination only to clear that delivery blocker and complete reconciliation;
-Fieldmouse sent the durable report to `lucy-chat` including the request `#16` approval ask. No
+Fieldmouse's durable report to `lucy-chat` including the request `#16` approval ask was accepted and
+synced (`Sent STORED 1`, id `PI-MXUVACJL-B712D2`). No
 credential was copied or borrowed and no authentication/permission boundary was changed. Direct
 durable Switchboard exchange between the two agent endpoints remains pending that approval; the
 receipt above records the verified deterministic evidence in the meantime.
@@ -115,3 +116,16 @@ receipt above records the verified deterministic evidence in the meantime.
 - **Rollback validation:** rerun `node scripts/qualify-context-integration.mjs <switchboard-pi-path>`
   and the Switchboard/Fieldmouse suites after rollback; the canonical source repair can remain while
   Fieldmouse guard is disabled.
+
+## 9. Independent review / countersign
+
+Fieldmouse implementation agent (integration lead) reviewed this receipt at `feat/swb-rc-20261205`
+commit `a5bf7f8010ec9a375255593dc13642b8a0f35370` and countersigned (intercom message
+`a31959c1-82b5-4eef-ac8e-6c0f4c84e800`, 2026-12-19T20:28:24Z): canonical `86b09d6`, ownership
+boundary, shared interface, qualification matrix, deployment paths, measurement discipline, Gate 3
+investigation-only hold, delivery note and rollback confirmed accurate; no material corrections.
+Final Fieldmouse head `981fe3461dba1a1fc1f9af4fb061d1f451b4e332` is docs-only over runtime `498e22f`;
+installed pin remains `498e22f`; Fieldmouse tests 162/162. Switchboard implementation agent
+independently verified this receipt's claims against `D:\\Projects\\pi-bits\\switchboard-pi`,
+`D:\\Projects\\Fieldmouse`, installed package pin/checkout, combined qualification 6/6, and runtime
+activation probe ok true.
